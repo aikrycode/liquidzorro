@@ -363,3 +363,46 @@ fn the_dead_man_switch_says_why_it_is_refused() {
     assert!(set_deadman(5).is_err(), "under 30 s");
 }
 
+
+#[test]
+fn the_dead_man_switch_arms_renews_and_clears() {
+    let _s = mock::session();
+    mock::with(|ex| ex.deadman_ok = true);
+    assert!(set_deadman(99_999).is_err(), "over a day");
+    assert_eq!(set_deadman(60), Ok(60));
+    assert_eq!(deadman_seconds(), 60);
+    let sent = || mock::with(|ex| ex.count("exchange:scheduleCancel"));
+    assert_eq!(sent(), 1);
+
+    renew_deadman();
+    assert_eq!(sent(), 1, "not due yet");
+    deadman::backdate(std::time::Duration::from_secs(21));
+    renew_deadman();
+    assert_eq!(sent(), 2, "a third of the window on: renewed");
+
+    // A failing renewal is logged once, and its recovery once.
+    mock::with(|ex| ex.deadman_ok = false);
+    deadman::backdate(std::time::Duration::from_secs(21));
+    renew_deadman();
+    renew_deadman();
+    assert_eq!(mock::log().iter().filter(|l| l.contains("not renewed")).count(), 1);
+    mock::with(|ex| ex.deadman_ok = true);
+    renew_deadman();
+    assert!(mock::logged("renewed again"));
+
+    assert_eq!(set_deadman(0), Ok(0));
+    assert_eq!(deadman_seconds(), 0);
+    assert_eq!(set_deadman(0), Ok(0), "already off: nothing sent");
+    renew_deadman();
+    assert_eq!(sent(), 6);
+}
+
+#[test]
+fn a_dead_man_request_that_fails_leaves_it_off() {
+    let _s = mock::session();
+    mock::with(|ex| ex.replies.insert("exchange:scheduleCancel".into(), "garbage".into()));
+    assert!(set_deadman(60).unwrap_err().contains("request failed"));
+    assert_eq!(deadman_seconds(), 0);
+    state::forget_process();
+    assert!(set_deadman(60).unwrap_err().contains("not logged in"));
+}

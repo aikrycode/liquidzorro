@@ -107,6 +107,14 @@ pub fn renew() {
     }
 }
 
+/// Makes the last renewal `by` older, so a test need not wait for one.
+#[cfg(test)]
+pub fn backdate(by: Duration) {
+    if let Some(a) = armed().as_mut() {
+        a.renewed -= by;
+    }
+}
+
 /// Renewing every third of the window leaves two more tries before the
 /// deadline if one request fails.
 fn due(window: Duration, renewed: Instant, now: Instant) -> bool {

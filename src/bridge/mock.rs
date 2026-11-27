@@ -59,6 +59,14 @@ pub struct Exchange {
     pub twaps: Vec<Value>,
     pub twap_fills: Vec<Value>,
     pub unified: bool,
+    /// Whether the WebSocket answers. Off by default, so prices come over
+    /// HTTP as most tests expect.
+    pub ws: bool,
+    /// Whether `scheduleCancel` is accepted, as on an account with the
+    /// volume for it. Testnet's answer, a refusal, by default.
+    pub deadman_ok: bool,
+    /// Whether a book subscription gets its first book. On by default.
+    pub books: bool,
 }
 
 impl Exchange {
@@ -77,6 +85,9 @@ impl Exchange {
             twaps: Vec::new(),
             twap_fills: Vec::new(),
             unified: false,
+            ws: false,
+            deadman_ok: false,
+            books: true,
         }
     }
 
@@ -180,6 +191,7 @@ fn reset_globals() {
     super::deadman::forget();
     super::forget_mids();
     crate::feed::stop();
+    drop_sockets();
 }
 
 fn start_server() {
@@ -198,6 +210,10 @@ fn start_server() {
 }
 
 fn serve(mut stream: TcpStream) {
+    let mut start = [0u8; 4];
+    if stream.peek(&mut start).is_ok() && &start == b"GET " {
+        return serve_ws(stream);
+    }
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     loop {
         let mut request_line = String::new();
@@ -446,6 +462,7 @@ fn act(ex: &mut Exchange, kind: &str, action: &Value) -> Option<Value> {
             ex.leverage.insert(coin, action["leverage"].as_u64()? as u32);
             json!({"status": "ok", "response": {"type": "default"}})
         }
+        "exchange:scheduleCancel" if ex.deadman_ok => json!({"status": "ok", "response": {"type": "default"}}),
         "exchange:scheduleCancel" => json!({"status": "err", "response":
             "Cannot set scheduled cancel time until enough volume traded. Required: $1000000. Traded: $0."}),
         "exchange:twapOrder" => {
@@ -569,4 +586,114 @@ pub fn trigger(oid: u64) {
         let o = ex.orders.get_mut(&oid).unwrap();
         o.status = "triggered".into();
     });
+}
+
+// --------------------------------------------------------------------------
+// The WebSocket: all-mids and book pushes, as the live feed subscribes them
+// --------------------------------------------------------------------------
+
+/// Outgoing lines for each open connection; `None` closes it.
+static SOCKETS: Mutex<Vec<std::sync::mpsc::Sender<Option<String>>>> = Mutex::new(Vec::new());
+
+fn sockets() -> MutexGuard<'static, Vec<std::sync::mpsc::Sender<Option<String>>>> {
+    SOCKETS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mids_push(ex: &Exchange) -> String {
+    let mids: serde_json::Map<String, Value> = ex.mids.iter().map(|(k, v)| (k.clone(), json!(s(*v)))).collect();
+    json!({"channel": "allMids", "data": {"mids": mids}}).to_string()
+}
+
+/// A book push for `coin`, a hair either side of its mid; `two_sided`
+/// false leaves the asks empty.
+fn book_push(ex: &Exchange, coin: &str, two_sided: bool) -> String {
+    let px = ex.mids.get(coin).copied().unwrap_or(1.0);
+    let asks = if two_sided { json!([{"px": s(px * 1.0005), "sz": "10", "n": 1}]) } else { json!([]) };
+    json!({"channel": "l2Book", "data": {"coin": coin, "time": 0,
+        "levels": [[{"px": s(px * 0.9995), "sz": "10", "n": 1}], asks]}})
+    .to_string()
+}
+
+/// Sends a line to every open connection.
+pub fn push(line: String) {
+    sockets().retain(|tx| tx.send(Some(line.clone())).is_ok());
+}
+
+/// Pushes the current mids, as the exchange does every few seconds.
+pub fn push_mids() {
+    let line = with(|ex| mids_push(ex));
+    push(line);
+}
+
+pub fn push_book(coin: &str, two_sided: bool) {
+    let line = with(|ex| book_push(ex, coin, two_sided));
+    push(line);
+}
+
+/// Closes every open connection, as a dropped line would.
+pub fn drop_sockets() {
+    for tx in sockets().drain(..) {
+        let _ = tx.send(None);
+    }
+}
+
+fn serve_ws(stream: TcpStream) {
+    if !exchange().as_ref().is_some_and(|ex| ex.ws) {
+        let mut stream = stream;
+        let _ = stream.write_all(concat!("HTTP/1.1 404 X", "\r\n", "Content-Length: 0", "\r\n\r\n").as_bytes());
+        return;
+    }
+    let Ok(mut socket) = tungstenite::accept(stream) else { return };
+    let _ = socket.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(20)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    sockets().push(tx);
+    loop {
+        while let Ok(out) = rx.try_recv() {
+            match out {
+                Some(line) => {
+                    if socket.send(tungstenite::Message::Text(line)).is_err() {
+                        return;
+                    }
+                }
+                None => {
+                    let _ = socket.close(None);
+                    let _ = socket.flush();
+                    return;
+                }
+            }
+        }
+        match socket.read() {
+            Ok(tungstenite::Message::Text(text)) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
+                let reply = match msg["method"].as_str() {
+                    Some("ping") => Some(json!({"channel": "pong"}).to_string()),
+                    Some("subscribe") => {
+                        let sub = &msg["subscription"];
+                        let _ = socket.send(tungstenite::Message::Text(
+                            json!({"channel": "subscriptionResponse", "data": msg}).to_string(),
+                        ));
+                        let guard = exchange();
+                        let Some(ex) = guard.as_ref() else { return };
+                        match sub["type"].as_str() {
+                            Some("allMids") => Some(mids_push(ex)),
+                            Some("l2Book") if !ex.books => None,
+                            Some("l2Book") => Some(book_push(ex, sub["coin"].as_str().unwrap_or(""), true)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(line) = reply {
+                    if socket.send(tungstenite::Message::Text(line)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(tungstenite::Message::Close(_)) => return,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return,
+        }
+    }
 }
