@@ -212,6 +212,9 @@ fn reset_globals() {
     let _ = state::take_lot_amount();
     super::deadman::forget();
     super::forget_mids();
+    super::forget_exit_checks();
+    state::set_take_profit(None);
+    state::set_last_error("");
     crate::feed::stop();
     drop_sockets();
 }

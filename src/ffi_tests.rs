@@ -222,3 +222,30 @@ fn logout_drops_the_session_and_keeps_the_trades() {
     assert!(mock::logged("carried over"));
     assert!(state::get_trade(id).is_some());
 }
+
+#[test]
+fn take_profit_and_the_last_error_through_the_commands() {
+    let _s = mock::session();
+    let distance = [100.0f64];
+    assert_eq!(unsafe { BrokerCommand(SET_TAKEPROFIT, distance.as_ptr() as isize) }, 100.0);
+    let bad = [-1.0f64];
+    assert_eq!(unsafe { BrokerCommand(SET_TAKEPROFIT, bad.as_ptr() as isize) }, -1.0);
+    assert_eq!(unsafe { BrokerCommand(SET_TAKEPROFIT, 0) }, -1.0);
+    let eth = c(PERP);
+    let (mut price, mut fill) = (0.0, 0);
+    let id = unsafe { BrokerBuy2(p(&eth), ETH_LOTS, 0.0, 0.0, &mut price, &mut fill) };
+    assert!(state::get_trade(id).unwrap().tp_oid.is_some());
+    let off = [0.0f64];
+    assert_eq!(unsafe { BrokerCommand(SET_TAKEPROFIT, off.as_ptr() as isize) }, 0.0);
+
+    let mut buffer = [0u8; 256];
+    assert_eq!(unsafe { BrokerCommand(GET_LAST_ERROR, buffer.as_mut_ptr() as isize) }, 0.0, "nothing failed yet");
+    assert_eq!(unsafe { BrokerBuy2(p(&eth), 10, 0.0, 0.0, &mut price, &mut fill) }, 0, "under the minimum");
+    let n = unsafe { BrokerCommand(GET_LAST_ERROR, buffer.as_mut_ptr() as isize) } as usize;
+    let reason = std::str::from_utf8(&buffer[..n]).unwrap();
+    assert!(reason.contains("minimum value"), "{reason}");
+    assert_eq!(buffer[n], 0, "terminated for Lite-C");
+    assert_eq!(unsafe { BrokerCommand(GET_LAST_ERROR, 0) }, 0.0);
+    state::set_last_error(&"x".repeat(400));
+    assert_eq!(unsafe { BrokerCommand(GET_LAST_ERROR, buffer.as_mut_ptr() as isize) }, 255.0, "cut to the buffer");
+}

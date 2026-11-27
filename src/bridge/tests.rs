@@ -251,6 +251,24 @@ fn an_api_wallet_trades_for_its_account() {
     assert!(refused.unwrap_err().contains("not of"), "a key used for another account");
 }
 
+/// For the runner's `agent` stage: approves a fresh API wallet for the
+/// account and writes its key and the account's address to
+/// `target/zorro-agent.env` (under the gitignored target folder). Prints
+/// neither. Replaces the account's unnamed API wallet, if any.
+#[test]
+#[ignore]
+fn writes_a_testnet_api_wallet_for_the_runner() {
+    let account = login(None, BaseUrl::Testnet).expect("login with the account's key");
+    let plugin = state::get().unwrap();
+    let (key, approved) = runtime::get()
+        .block_on(plugin.exchange_client.approve_agent(None))
+        .expect("approve an API wallet");
+    assert!(matches!(approved, ExchangeResponseStatus::Ok(_)), "not approved");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/zorro-agent.env");
+    std::fs::write(&path, format!("HL_TESTNET_AGENT_KEY={key:#x}\nHL_TESTNET_ACCOUNT={account:#x}\n"))
+        .expect("write the runner's API wallet");
+}
+
 /// EXPORT_ASSETS writes every perp and spot pair, with the same lot and
 /// PIP the plugin trades with. No orders.
 #[test]
@@ -827,6 +845,36 @@ fn a_stop_rests_on_the_exchange_and_leaves_with_the_trade() {
         state::get_trade(id).expect("trade").stop_oid.is_none(),
         "the trade still thinks it has a stop"
     );
+}
+
+/// A take-profit rests on the exchange beside the stop, above a long, and
+/// both leave with the trade. One perp round trip at the minimum size; the
+/// exits are 10% away, so neither can fire during the test.
+#[test]
+#[ignore]
+fn a_take_profit_rests_beside_the_stop_and_leaves_with_the_trade() {
+    login(None, BaseUrl::Testnet).expect("login should succeed");
+    let price = asset_price(TEST_PERP).expect("perp price");
+    let amount = (minimum_qty(price) * AMOUNT_SCALE).round() as i32;
+    set_leverage(TEST_PERP, 1).expect("1x");
+    state::set_take_profit(Some(price * 0.10));
+    let (id, fill_px, fill) = place_order(TEST_PERP, amount, 0.0, false, price * 0.10).expect("long");
+    let t = state::get_trade(id).expect("trade");
+    let (stop, tp) = (t.stop_oid.expect("a stop"), t.tp_oid.expect("a take-profit"));
+
+    let plugin = state::get().unwrap();
+    let open = runtime::get().block_on(plugin.info_client.open_orders(plugin.address)).expect("open orders");
+    let tp_order = open.iter().find(|o| o.oid == tp).expect("the exchange is not holding the take-profit");
+    assert_eq!(tp_order.side, "A", "a long's take-profit sells");
+    assert!(open.iter().any(|o| o.oid == stop));
+    let status = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, tp)).unwrap();
+    let trigger: f64 = status.order.unwrap().order.trigger_px.parse().unwrap();
+    assert!(trigger > fill_px * 1.05, "the take-profit is not above the entry: {trigger} vs {fill_px}");
+    assert_eq!(trade_status(id).unwrap().4, fill, "neither exit has fired");
+
+    close_trade(id, fill, 0.0).expect("close");
+    let after = runtime::get().block_on(plugin.info_client.open_orders(plugin.address)).expect("open orders");
+    assert!(!after.iter().any(|o| o.oid == tp || o.oid == stop), "an exit outlived its trade: {after:?}");
 }
 
 /// The spot close path as BrokerSell2 takes it, on the failures the Zorro

@@ -341,6 +341,7 @@ pub unsafe extern "C" fn BrokerBuy2(
         if let Some(lot_amount) = state::take_lot_amount() {
             if let Err(e) = bridge::check_lot_amount(symbol, lot_amount) {
                 if !closing {
+                    state::set_last_error(&e);
                     state::log_message(&format!("BrokerBuy2: {side} {symbol} FAILED: {e}"));
                     return 0;
                 }
@@ -377,6 +378,7 @@ pub unsafe extern "C" fn BrokerBuy2(
                 zorro_id
             }
             Err(e) => {
+                state::set_last_error(&e);
                 state::log_message(&format!("BrokerBuy2: {side} {symbol} FAILED: {e}"));
                 0
             }
@@ -420,6 +422,7 @@ pub unsafe extern "C" fn BrokerSell2(
             trade_id
         }
         Err(e) => {
+            state::set_last_error(&e);
             state::log_message(&format!("BrokerSell2({trade_id}) FAILED: {e}"));
             0
         }
@@ -523,6 +526,17 @@ const SET_SYMBOL: c_int = 132;
 /// before an order -- it is held and set on the asset of the next order.
 /// Returns the leverage, or 0 if refused (logged).
 const SET_LEVERAGE: c_int = 140;
+
+/// SET_TAKEPROFIT (plugin-specific): `parameter` points at a `var`, the
+/// take-profit distance from the fill price in price units, for the next
+/// entry only. 0 clears it. Returns the distance, -1 if refused.
+const SET_TAKEPROFIT: c_int = 2004;
+
+/// GET_LAST_ERROR (plugin-specific): copies the exchange's reason for the
+/// last order that failed into the `char*` buffer in `parameter` (at least
+/// 256 bytes), and returns its length; 0 if no order has failed.
+const GET_LAST_ERROR: c_int = 2005;
+const LAST_ERROR_BUFFER: usize = 256;
 
 /// EXPORT_ASSETS (plugin-specific): write an asset list of every perp and
 /// spot pair on the network logged in to, from the exchange's own data, to
@@ -662,6 +676,34 @@ pub unsafe extern "C" fn BrokerCommand(command: c_int, parameter: isize) -> f64 
                     0.0
                 }
             }
+        }
+        SET_TAKEPROFIT => {
+            let ptr = parameter as *const f64;
+            if ptr.is_null() {
+                return -1.0;
+            }
+            let distance = ptr.read_unaligned();
+            if !(distance.is_finite() && distance >= 0.0) {
+                state::log_message(&format!("BrokerCommand(SET_TAKEPROFIT): {distance} is not a distance"));
+                return -1.0;
+            }
+            state::set_take_profit((distance > 0.0).then_some(distance));
+            distance
+        }
+        GET_LAST_ERROR => {
+            let buffer = parameter as *mut u8;
+            if buffer.is_null() {
+                return 0.0;
+            }
+            let reason = state::last_error();
+            // Cut on a character boundary, leaving room for the terminator.
+            let mut n = reason.len().min(LAST_ERROR_BUFFER - 1);
+            while !reason.is_char_boundary(n) {
+                n -= 1;
+            }
+            std::ptr::copy_nonoverlapping(reason.as_ptr(), buffer, n);
+            *buffer.add(n) = 0;
+            n as f64
         }
         EXPORT_ASSETS => {
             let Some(path) = read_cstr(parameter as *const c_char).filter(|p| !p.is_empty()) else {

@@ -65,6 +65,10 @@
 // asset list, from the exchange's own data. Written to Log, so the run
 // leaves History alone.
 #define CMD_EXPORT_ASSETS  4001
+// Plugin-specific: a take-profit distance for the next entry (var*), and
+// the exchange's reason for the last failed order (char* buffer).
+#define CMD_SET_TAKEPROFIT 2004
+#define CMD_GET_LAST_ERROR 2005
 #define EXPORT_FILE        "Log\\AssetsHyperliquidExport.csv"
 // The exchange's smallest TWAP is $100. Only the first slices fill before
 // the test closes it, so it costs cents, not the whole $110.
@@ -119,8 +123,24 @@ int TwapPollsLeft;
 int LimitCancelled;
 int FlattenTriesLeft;
 var WholeLots;
+var TakeProfitDist[1];
 var Exported;        // assets EXPORT_ASSETS wrote
 int WholeTriesLeft;
+// Set when the exchange refused to close the whole-coin perp only because
+// its testnet book sat too far from the oracle price, which no order can
+// get around. Its position is then left for flattens_leftover_perps.
+int WholeOffOracle;
+// The whole-coin perp position held before its section, which an earlier
+// cut-short run can have left; the checks measure from it.
+var WholeBefore;
+char LastError[256];
+
+// Whether the plugin's reason for the last failed order contains `Text`.
+int lastErrorHas(string Text)
+{
+	brokerCommand(CMD_GET_LAST_ERROR, LastError);
+	return strstr(LastError, Text) != 0;
+}
 
 // Whether the exported list's row for the current asset has the PIP and
 // LotAmount Zorro trades it with. Both come from the plugin in live
@@ -474,6 +494,10 @@ function run()
 		OrderLimit = 0;
 		StopFactor = 1;                   // the exchange owns this stop
 		Stop = STOP_PCT*Price;            // distance, not a level
+		// And a take-profit as far above, held by the exchange too.
+		TakeProfitDist[0] = STOP_PCT*Price;
+		check("SET_TAKEPROFIT holds a distance for the next entry",
+			brokerCommand(CMD_SET_TAKEPROFIT, TakeProfitDist) == TakeProfitDist[0]);
 		Lots = lotsFor(TRADE_USD);
 		if(Lots <= 0) return;
 		enterLong();
@@ -742,6 +766,8 @@ Position a minute later: %.0f lots", Held);
 		if(!budgetOk()) { Phase = PH_REPORT; return; }
 		printf("\n--- whole-coin perp ---");
 		check("A whole-coin perp has LotAmount 1", LotAmount == 1);
+		WholeBefore = heldLots();
+		if(WholeBefore != 0) printf("\n%s already held %.0f lots before this run", WHOLE_SYMBOL, WholeBefore);
 		brokerCommand(CMD_SET_ORDERTYPE, ORDERTYPE_IOC);
 		OrderLimit = 0;
 		WholeLots = lotsFor(TRADE_USD);
@@ -759,8 +785,8 @@ Position a minute later: %.0f lots", Held);
 		for(open_trades) if(strstr(Asset, "kPEPE")) Booked += TradeLots;
 		asset(WHOLE_SYMBOL);   // the trade loop may leave another asset selected
 		printf("\n%s held %.0f lots, Zorro books %.0f", WHOLE_SYMBOL, Held, Booked);
-		check("A whole-coin perp is held in lots of one coin", Held == WholeLots);
-		check("Zorro books the whole-coin trade at the size held", Booked == Held);
+		check("A whole-coin perp is held in lots of one coin", Held - WholeBefore == WholeLots);
+		check("Zorro books the whole-coin trade at the size held", Booked == Held - WholeBefore);
 		exitLong();
 		WholeTriesLeft = 3;
 		Phase = PH_WHOLE_FLAT;
@@ -771,12 +797,16 @@ Position a minute later: %.0f lots", Held);
 		var Held;
 		asset(WHOLE_SYMBOL);
 		Held = heldLots();
-		if(Held != 0 && --WholeTriesLeft > 0) {
-			printf("\nClosing %s residual: %.0f lots", WHOLE_SYMBOL, Held);
+		if(Held != WholeBefore && --WholeTriesLeft > 0) {
+			printf("\nClosing %s residual: %.0f lots", WHOLE_SYMBOL, Held - WholeBefore);
 			exitLong();
 			return;
 		}
-		check("The whole-coin perp closes flat", Held == 0);
+		if(Held != WholeBefore && lastErrorHas("oracle")) {
+			WholeOffOracle = 1;
+			printf("\n!! %s's testnet book is outside the exchange's oracle band; %.0f lots left for flattens_leftover_perps", WHOLE_SYMBOL, Held);
+		}
+		check("The whole-coin perp closes, unless the oracle band refuses it", Held == WholeBefore || WholeOffOracle);
 		Phase = PH_LOT_MISMATCH;
 		return;
 	}
@@ -819,6 +849,7 @@ Position a minute later: %.0f lots", Held);
 		Lots = ceil(2.0/Price*AMOUNT_SCALE);   // ~$2: under the minimum
 		enterLong();
 		printf("\nUndersized order submitted (expect a clean rejection above)");
+		check("GET_LAST_ERROR gives the exchange's reason", lastErrorHas("minimum value"));
 		FlattenTriesLeft = 3;
 		Phase = PH_FLATTEN;
 		return;
@@ -859,7 +890,7 @@ Position a minute later: %.0f lots", Held);
 	}
 
 	if(Phase == PH_REPORT) {
-		var EndBalance, Held;
+		var EndBalance, Held, WholeHeld;
 		int Resting = 0;
 
 		// PH_FLATTEN has already cancelled and closed; anything still here
@@ -874,11 +905,15 @@ Position a minute later: %.0f lots", Held);
 
 		check("Undersized order left the position unchanged",
 			abs(Held - PositionBeforeReject) <= dustLots());
-		check("Account ends flat", isFlat(Held));
+		asset(WHOLE_SYMBOL);
+		WholeHeld = heldLots();
+		asset(PERP_SYMBOL);
+		check("Every perp ends as it started", isFlat(Held) && (WholeHeld == WholeBefore || WholeOffOracle));
 		// The exchange being flat is not enough: a trade Zorro still thinks
 		// is open retries its close for as long as it runs.
 		Resting = 0;
-		for(open_trades) if(TradeLots > 0) Resting++;
+		for(open_trades) if(TradeLots > 0 && !(WholeOffOracle && strstr(Asset, "kPEPE"))) Resting++;
+		asset(PERP_SYMBOL);
 		check("Zorro holds no open trades at the end", Resting == 0);
 		check("Balance stayed above the floor", EndBalance >= MIN_BALANCE);
 

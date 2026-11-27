@@ -10,6 +10,9 @@ Stages, run in the order given:
   live:<name>      one #[ignore]d live test against testnet (may trade)
   probe            HyperliquidProbe.c in Zorro: logs in, prices, no orders
   spot, perp       the Lite-C stress tests in Zorro (they trade on testnet)
+  agent            HyperliquidProbe.c logged in through an API wallet: a
+                   fresh one is approved for the account, its key goes
+                   into Zorro's environment and the account into Login
   restart          HyperliquidRestartTest.c twice, in two Zorro processes:
                    a trade opened by the first is closed by the second
   <Script>         any other script in Zorro's Strategy folder
@@ -57,6 +60,8 @@ ALIASES = {
 # Measured: spot ~20, perp ~45; a stress test waits for bars, so it cannot
 # be hurried. Each limit leaves 15 minutes beyond a slow run.
 RESTART = "HyperliquidRestartTest"
+# Where the live helper leaves the API wallet for the agent stage.
+AGENT_FILE = REPO / "target" / "zorro-agent.env"
 TIMEOUTS = {"HyperliquidProbe": 5, RESTART: 10, "HyperliquidStressTest": 55, "HyperliquidPerpStressTest": 75}
 DEFAULT_TIMEOUT = 75
 # Live tests that clear what a cut-short run leaves on the exchange.
@@ -107,11 +112,14 @@ class Outcome:
     login_error: str | None = None
     refusals: list = field(default_factory=list)
     errors: list = field(default_factory=list)
+    agent: bool = False  # logged in through an API wallet
 
 
 def parse(lines) -> Outcome:
     out = Outcome()
     for line in lines:
+        if "with its API wallet" in line:
+            out.agent = True
         if m := _CHECK.match(line):
             (out.passed if m.group(1) == "PASS" else out.failed).append(m.group(2))
         elif m := _RESULT.search(line):
@@ -139,6 +147,7 @@ def combine(window: Outcome, log: Outcome | None) -> Outcome:
     else:
         out.network = log.network or window.network
     out.login_error = log.login_error or window.login_error
+    out.agent = window.agent or log.agent
     out.errors = log.errors + [e for e in window.errors if e not in log.errors]
     out.refusals = log.refusals + [r for r in window.refusals if r not in log.refusals]
     return out
@@ -202,6 +211,9 @@ def parse_stages(args: list) -> list:
     for arg in args:
         if arg == "restart":
             out += [("zorro", RESTART, None)] * 2
+        elif arg.split(":")[0] == "agent":
+            _, _, expect = arg.partition(":")
+            out.append(("agent", "HyperliquidProbe", int(expect) if expect else None))
         else:
             out.append(parse_stage(arg))
     return out
@@ -236,7 +248,7 @@ user32.PostMessageA.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 
 LB_GETTEXT, LB_GETTEXTLEN, LB_GETCOUNT, WM_CLOSE = 0x0189, 0x018A, 0x018B, 0x0010
 CB_GETCOUNT, CB_GETCURSEL, CB_SETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN = 0x0146, 0x0147, 0x014E, 0x0148, 0x0149
-WM_COMMAND, CBN_SELCHANGE, BM_CLICK = 0x0111, 1, 0x00F5
+WM_COMMAND, CBN_SELCHANGE, BM_CLICK, WM_SETTEXT = 0x0111, 1, 0x00F5, 0x000C
 # Control ids of Zorro 3.11's main window, read from a live window.
 ID_BROKER, ID_ACCOUNT, ID_USER, ID_PASSWORD, ID_TRADE, ID_MESSAGES = 1017, 1003, 1000, 1001, 1062, 1028
 
@@ -318,9 +330,13 @@ def select(window, control_id: int, wanted: str) -> str | None:
     return combo_selected(combo)
 
 
-def prepare_and_trade(window) -> list:
-    """Broker Hyperliquid, account Demo, blank login, then [Trade]. Returns
-    why it would not press it; empty when pressed."""
+def prepare_and_trade(window, user: str = "") -> list:
+    """Broker Hyperliquid, account Demo, Login `user` (blank by default),
+    blank Password, then [Trade]. Returns why it would not press it; empty
+    when pressed."""
+    if user:
+        login = user32.GetDlgItem(window, ID_USER)
+        user32.SendMessageA(login, WM_SETTEXT, 0, ctypes.addressof(ctypes.create_string_buffer(user.encode())))
     broker = select(window, ID_BROKER, "Hyperliquid")
     account = select(window, ID_ACCOUNT, "Demo")
     problems = []
@@ -328,11 +344,13 @@ def prepare_and_trade(window) -> list:
         problems.append(f"broker box shows {broker!r}, not 'Hyperliquid'")
     if account != "Demo":
         problems.append(f"account box shows {account!r}, not 'Demo'")
-    for cid, name in ((ID_USER, "Login"), (ID_PASSWORD, "Password")):
-        edit = user32.GetDlgItem(window, cid)
-        if edit and window_text(edit):
-            # A typed key would be used instead, on either network.
-            problems.append(f"the {name} field is not empty")
+    login = user32.GetDlgItem(window, ID_USER)
+    if login and window_text(login) != user:
+        problems.append(f"the Login field shows {redact(window_text(login))!r}, not {redact(user)!r}")
+    password = user32.GetDlgItem(window, ID_PASSWORD)
+    if password and window_text(password):
+        # A typed key would be used instead, on either network.
+        problems.append("the Password field is not empty")
     trade = user32.GetDlgItem(window, ID_TRADE)
     if not trade or window_text(trade) != "Trade":
         problems.append("no [Trade] button")
@@ -407,11 +425,15 @@ def run_cargo(args: list, key: str | None, label: str) -> tuple[int, list]:
     return cargo_verdict(r.returncode, output)
 
 
-def run_zorro(zorro: Path, script: str, key: str, timeout_min: float) -> tuple[Outcome, bool]:
-    """Runs `script` in [Trade] mode. Returns what it showed, and whether it
-    may have been cut short with trades open."""
+def run_zorro(zorro: Path, script: str, key: str, timeout_min: float,
+              user: str = "", extra_env: dict | None = None) -> tuple[Outcome, bool]:
+    """Runs `script` in [Trade] mode, with `user` in Login. Returns what it
+    showed, and whether it may have been cut short with trades open."""
     env = dict(os.environ)
-    env[KEY_ENV] = key
+    env.pop(KEY_ENV, None)
+    if key:
+        env[KEY_ENV] = key
+    env.update(extra_env or {})
     started = time.time()
     # A script name alone only selects it, which free Zorro allows.
     proc = subprocess.Popen(
@@ -423,7 +445,7 @@ def run_zorro(zorro: Path, script: str, key: str, timeout_min: float) -> tuple[O
         say(f"!! Zorro showed no window for {script}")
         close_zorro(proc.pid)
         return Outcome(errors=["Zorro showed no window"]), False
-    problems = prepare_and_trade(window)
+    problems = prepare_and_trade(window, user)
     if problems:
         for p in problems:
             say(f"!! not trading: {p}")
@@ -464,6 +486,25 @@ def run_zorro(zorro: Path, script: str, key: str, timeout_min: float) -> tuple[O
     return combine(parse(lines), log_out), cut_short
 
 
+def run_agent(zorro: Path, key: str, expect: int | None, timeout_min: float):
+    """The probe through an API wallet: approves a fresh one, then logs in
+    with the account in Login and only the wallet's key in the environment."""
+    args = ["test", "--lib", "--", "--ignored", "--test-threads=1", "--exact",
+            "bridge::tests::writes_a_testnet_api_wallet_for_the_runner"]
+    code, reasons = run_cargo(args, key, "agent: approve an API wallet")
+    wallet = read_env(AGENT_FILE)
+    AGENT_FILE.unlink(missing_ok=True)
+    if code != EXIT_PASS or not wallet.get("HL_TESTNET_AGENT_KEY"):
+        return EXIT_INCOMPLETE, reasons or ["no API wallet was written"], None
+    # The account's own key is left out, so only the API wallet can log in.
+    out, _ = run_zorro(zorro, "HyperliquidProbe", "", timeout_min, user=wallet["HL_TESTNET_ACCOUNT"],
+                       extra_env={"HL_TESTNET_AGENT_KEY": wallet["HL_TESTNET_AGENT_KEY"]})
+    code, reasons = verdict(out, expect)
+    if code == EXIT_PASS and not out.agent:
+        code, reasons = EXIT_FAIL, ["the login did not go through the API wallet"]
+    return code, reasons, out
+
+
 def newest_log(zorro: Path, script: str, since: float) -> Path | None:
     logs = [p for p in (zorro / "Log").glob(f"{script}_*.log") if p.stat().st_mtime >= since - 2]
     return max(logs, key=lambda p: p.stat().st_mtime, default=None)
@@ -500,7 +541,7 @@ def main(argv=None) -> int:
     env = read_env(REPO / ".env")
     key = env.get(KEY_ENV)
     zorro = Path(env.get("ZORRO_DIR") or os.environ.get("ZORRO_DIR") or Path.home() / "Zorro")
-    needs_zorro = a.deploy or any(kind == "zorro" for kind, _, _ in stages)
+    needs_zorro = a.deploy or any(kind in ("zorro", "agent") for kind, _, _ in stages)
     if not key and (needs_zorro or any(kind == "live" for kind, _, _ in stages)):
         say(f"{KEY_ENV} is not set in the repo's .env")
         return EXIT_INCOMPLETE
@@ -531,6 +572,9 @@ def main(argv=None) -> int:
             args = ["test", "--lib", "--", "--ignored", "--test-threads=1", "--exact", f"bridge::tests::{name}"]
             code, reasons = run_cargo(args, key, f"live:{name}")
             report(f"live:{name}", code, reasons)
+        elif kind == "agent":
+            code, reasons, out = run_agent(zorro, key, expect, a.timeout or TIMEOUTS[name])
+            report("agent", code, reasons, out)
         else:
             out, cut_short = run_zorro(zorro, name, key, a.timeout or TIMEOUTS.get(name, DEFAULT_TIMEOUT))
             code, reasons = verdict(out, expect)

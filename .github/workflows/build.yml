@@ -1,0 +1,78 @@
+# Tests and release builds of the plugin.
+#
+# Every push and pull request runs the offline tests and builds both DLLs,
+# kept as the run's artifact. A tag `v*` also publishes them as a GitHub
+# release. No secret is used: the offline tests trade against the mock
+# exchange on localhost, never a real one.
+
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The SDK is a path dependency (../hyperliquid-rust-sdk), so it is
+  # checked out beside the plugin at the commit the plugin is tested with.
+  SDK_REPO: hyperliquid-dex/hyperliquid-rust-sdk
+  SDK_REV: aac75585daf12d0a3761126cc7da7a5e035b5853
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: liquidzorro
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SDK_REPO }}
+          ref: ${{ env.SDK_REV }}
+          path: hyperliquid-rust-sdk
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - name: Offline tests
+        working-directory: liquidzorro
+        run: cargo test
+      - name: Release DLLs
+        working-directory: liquidzorro
+        shell: pwsh
+        run: |
+          cargo build --release
+          cargo build --release --target i686-pc-windows-msvc
+          New-Item -ItemType Directory -Force dist/Plugin, dist/Plugin64, dist/History, dist/Strategy | Out-Null
+          Copy-Item target/i686-pc-windows-msvc/release/liquidzorro.dll dist/Plugin/Hyperliquid.dll
+          Copy-Item target/release/liquidzorro.dll dist/Plugin64/Hyperliquid.dll
+          Copy-Item examples/AssetsHyperliquid.csv, examples/Accounts.csv dist/History/
+          Copy-Item examples/*.c, examples/*.cpp dist/Strategy/
+          Copy-Item README.md, LICENSE* dist/ -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liquidzorro-${{ github.sha }}
+          path: liquidzorro/dist
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: liquidzorro-${{ github.sha }}
+          path: dist
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive -Path dist/* -DestinationPath "liquidzorro-${{ github.ref_name }}.zip"
+          gh release create "${{ github.ref_name }}" "liquidzorro-${{ github.ref_name }}.zip" `
+            --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --generate-notes --prerelease

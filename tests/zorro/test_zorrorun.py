@@ -114,6 +114,12 @@ class Stages(unittest.TestCase):
         self.assertEqual(z.parse_stage("unit"), ("unit", "cargo test", None))
         self.assertEqual(z.parse_stage("live:exports_the_asset_list"), ("live", "exports_the_asset_list", None))
 
+    def test_agent_is_the_probe_through_an_api_wallet(self):
+        self.assertEqual(z.parse_stages(["agent:3"]), [("agent", "HyperliquidProbe", 3)])
+        out = run(window=WINDOW + ["!Hyperliquid: trading 0x1 with its API wallet 0x2"])
+        self.assertTrue(out.agent)
+        self.assertFalse(run().agent)
+
     def test_restart_is_two_zorro_runs(self):
         run = ("zorro", "HyperliquidRestartTest", None)
         self.assertEqual(z.parse_stages(["unit", "restart"]), [("unit", "cargo test", None), run, run])

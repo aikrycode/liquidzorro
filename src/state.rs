@@ -55,6 +55,14 @@ pub struct TradeInfo {
     /// Held so closing the trade can cancel it: a stop left behind would
     /// still be live against whatever position comes next.
     pub stop_oid: Option<u64>,
+    /// Order id of this trade's take-profit on the exchange, while one
+    /// rests there. Cancelled with the trade, like the stop.
+    pub tp_oid: Option<u64>,
+    /// Price and gross profit of an exit the exchange carried out by itself
+    /// (a stop or take-profit firing), for `BrokerTrade` to report: Zorro
+    /// sent no close, so it learns the result only from there.
+    pub exit_price: Option<f64>,
+    pub exit_profit: f64,
     /// True while the order was last seen resting unfilled. Lets an order
     /// the exchange briefly calls unknown keep its last known state.
     pub pending: bool,
@@ -83,6 +91,9 @@ impl TradeInfo {
             close_fees: 0.0,
             pending_close_oids: Vec::new(),
             stop_oid: None,
+            tp_oid: None,
+            exit_price: None,
+            exit_profit: 0.0,
             pending: false,
             twap_id: None,
             twap_running: false,
@@ -368,12 +379,65 @@ pub fn mark_closed(zorro_id: i32) {
         info.remaining_sz = 0.0;
         info.closed = true;
         info.stop_oid = None;
+        info.tp_oid = None;
     });
 }
 
 /// Forgets a stop the exchange no longer holds.
 pub fn forget_stop(zorro_id: i32) {
     with_trade(zorro_id, |info| info.stop_oid = None);
+}
+
+/// Forgets a take-profit the exchange no longer holds.
+pub fn forget_tp(zorro_id: i32) {
+    with_trade(zorro_id, |info| info.tp_oid = None);
+}
+
+/// Retires a trade one of its exit orders closed on the exchange, at
+/// `price`, with `profit` gross and `fee` paid for the exit.
+pub fn mark_exited(zorro_id: i32, price: f64, profit: f64, fee: f64) {
+    with_trade(zorro_id, |info| {
+        info.remaining_sz = 0.0;
+        info.closed = true;
+        info.exit_price = Some(price);
+        info.exit_profit = profit;
+        info.close_fees += fee;
+    });
+}
+
+pub fn set_tp_oid(zorro_id: i32, oid: u64) {
+    with_trade(zorro_id, |info| info.tp_oid = Some(oid));
+}
+
+/// Hands back this trade's take-profit order id and forgets it.
+pub fn take_tp_oid(zorro_id: i32) -> Option<u64> {
+    let plugin = get()?;
+    let oid = plugin.trades.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&zorro_id)?.tp_oid.take();
+    persist();
+    oid
+}
+
+// The SET_TAKEPROFIT distance, held for the next entry, which uses it up.
+static TAKE_PROFIT: Mutex<Option<f64>> = Mutex::new(None);
+
+pub fn set_take_profit(distance: Option<f64>) {
+    *TAKE_PROFIT.lock().unwrap_or_else(|e| e.into_inner()) = distance;
+}
+
+pub fn take_take_profit() -> Option<f64> {
+    TAKE_PROFIT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+// The exchange's reason for the last order the plugin could not place,
+// for GET_LAST_ERROR: Zorro itself only learns that an order failed.
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_last_error(reason: &str) {
+    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = reason.to_string();
+}
+
+pub fn last_error() -> String {
+    LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Drops the current session, so the next `BrokerLogin` reconnects from

@@ -6,7 +6,7 @@ A [Zorro](https://zorro-project.com/manual/toc.php) broker plugin for trading Hy
 
 - **API wallets**, so the key Zorro holds cannot withdraw.
 - **Perps and spot** from one plugin and one asset list, with real shorts, leverage (cross margin) and funding.
-- **Market, limit, post-only and TWAP orders**, stop-losses held on the exchange, and moving or cancelling resting orders.
+- **Market, limit, post-only and TWAP orders**, stop-losses and take-profits held on the exchange, and moving or cancelling resting orders.
 - **Live prices** from Hyperliquid's WebSocket feed, and minute history for Zorro's lookback.
 - **Trades that survive** a dropped connection and a restart of Zorro.
 - **An asset list** for every perp and spot pair, written by the plugin from the exchange's own data.
@@ -28,6 +28,8 @@ This is the exact sequence that worked when setting this project up. It walks th
 7. **Keep the private key handy.** It goes in Zorro's Password field.
 
 ### 2. The plugin
+
+A prebuilt plugin is attached to each [release](https://github.com/aikrycode/liquidzorro/releases): unzip it into Zorro's folder, which puts `Hyperliquid.dll` into `Plugin\` and `Plugin64\` and the asset list and examples into `History\` and `Strategy\`, then go on at step 4. To build it yourself instead:
 
 1. **Build it** (Rust toolchain; the SDK checked out beside this repo):
    ```powershell
@@ -106,6 +108,8 @@ Zorro passes order sizes as a 32-bit count of lots, so one lot has to be a fract
 - **A resting limit order** needs `OrderLimit` and GTC; Zorro then polls it until it fills or is cancelled. Orders under the exchange's $10 minimum are refused.
 - **A TWAP entry** must be sent with `setf(TradeMode, TR_GTC)`, or Zorro never sees its slices fill.
 - **Stops:** a `Stop` on an entry is placed on the exchange as a stop-market order, so it holds if Zorro stops.
+- **Take-profits:** `var TP[1]; TP[0] = 50; brokerCommand(2004, TP);` before an entry places a take-profit 50 price units past its fill, on the exchange, beside any stop. It is for that entry only. When a stop or take-profit fires, Zorro learns at its next poll, within about 5 seconds, and books the trade closed at the exit's price; the other exit order is cancelled.
+- **Why an order failed:** `char Reason[256]; brokerCommand(2005, Reason);` copies the exchange's reason for the last order that failed, e.g. `Order must have minimum value of $10`.
 
 ### Plugin commands
 
@@ -119,6 +123,8 @@ Zorro passes order sizes as a 32-bit count of lots, so one lot has to be a fract
 | `DO_MODIFY` | 2001 | `var[3]`: trade id, new limit, new lots (0 keeps the size) | 1 if the order rests at the new price, 0 if refused -- always for a move through the book |
 | `SET_TWAP` | 2002 | minutes, 5-1440; 0 off | the minutes, -1 if out of range |
 | `SET_DEADMAN` | 2003 | seconds, 30-86400; 0 off | the seconds, -1 if refused |
+| `SET_TAKEPROFIT` | 2004 | `var[1]`: distance from the fill in price units; 0 off | the distance, -1 if refused. Next entry only |
+| `GET_LAST_ERROR` | 2005 | `char[256]` buffer | the length of the reason copied, 0 if no order has failed |
 | `EXPORT_ASSETS` | 4001 | file name, relative to Zorro's folder | the number of assets written, 0 on failure |
 
 ### Restarting Zorro
@@ -156,6 +162,7 @@ Deleting the file, or logging in to another account or network first, loses this
 - **Spot leftovers under one size step are lost:** a Hyperliquid spot buy pays its fee in the coin bought, so closing the trade always leaves a fraction of one size step that no order can sell. The plugin closes the trade anyway and books that fraction as a loss, because Hyperliquid sweeps such balances from the wallet -- on testnet within minutes, with nothing returned. On fine-stepped pairs this is a fraction of a cent; on PURR/USDC, which trades in whole coins, it is up to one coin (~$4.50) per trade. If the account already holds some of the coin, the close sells the whole step anyway and the shortfall comes out of those coins, so nothing is lost.
 - **The spot stress test needs $825 on the testnet account:** it refuses to start below its $750 floor plus the $75 it trades. The perp test needs $780. Fees and spot slivers wear the balance down a little each run; top it up from the testnet faucet.
 - **A market order fails when the book is far from the oracle:** Hyperliquid refuses a perp order priced too far from the asset's oracle price. A market order is sent 5% past the best price; when that is refused it is sent again at 1%, then at the best price itself. If the whole book sits outside the band, which happens on thin testnet markets (kPEPE's book has sat about 12% under its oracle), the order fails with the reason, and a position stays open until the book comes back. The perp stress test's whole-coin section fails then, and its kPEPE position is left for `flattens_leftover_perps`.
+- **A take-profit or stop is only placed on an entry that fills at once:** a resting limit entry gets neither when it later fills. Both have been tested on perps only.
 - **An API wallet's expiry is not checked at login:** the login confirms the key is an API wallet of the account, but Hyperliquid does not report when it expires. Once it has, every order is refused with the exchange's reason; approve a new wallet and paste its key.
 - **`HL_TESTNET_PRIVKEY` works on testnet only:** a blank Password falls back to it on Demo, but on Real the login fails with `mainnet needs the key in the Password field`. This keeps a run started with the key in its environment, and the account left on Real, from trading real funds.
 - **A trade closed by hand while Zorro was down is only noticed on perps:** at the next start the plugin retires a trade whose stop fired, or a perp trade whose position is flat. A spot trade sold by hand, or a perp position only partly closed, is still reported at its old size until Zorro closes it. See [Restarting Zorro](#restarting-zorro).

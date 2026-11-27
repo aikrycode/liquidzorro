@@ -18,6 +18,7 @@ use crate::state::TradeInfo;
 
 /// Overrides the folder the journal lives in. Zorro's own `Data` folder is
 /// used otherwise, or the working folder when there is none.
+#[cfg_attr(test, allow(dead_code))]
 pub const DIR_ENV: &str = "LIQUIDZORRO_JOURNAL_DIR";
 
 #[derive(Serialize, Deserialize)]

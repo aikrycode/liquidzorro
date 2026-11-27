@@ -21,6 +21,9 @@ use crate::ffi::{T6, NAY};
 use crate::{runtime, state};
 
 const TESTNET_PRIVKEY_ENV: &str = "HL_TESTNET_PRIVKEY";
+/// The same for an API wallet: used, on testnet only, when User names an
+/// account and Password is blank. For unattended runs through Zorro.
+const TESTNET_AGENT_ENV: &str = "HL_TESTNET_AGENT_KEY";
 
 /// Logs in with `privkey` (falls back to `HL_TESTNET_PRIVKEY` on testnet,
 /// for dev use) against `base_url`. Replaces any previous session, so a `[Stop]` /
@@ -40,12 +43,14 @@ pub fn login_as(
     base_url: BaseUrl,
 ) -> Result<alloy::primitives::Address, String> {
     let mainnet = matches!(base_url, BaseUrl::Mainnet);
-    let privkey = choose_key(privkey, mainnet, env::var(TESTNET_PRIVKEY_ENV).ok())?;
+    let account = account.map(str::trim).filter(|a| !a.is_empty());
+    let from_env = env::var(if account.is_some() { TESTNET_AGENT_ENV } else { TESTNET_PRIVKEY_ENV }).ok();
+    let privkey = choose_key(privkey, mainnet, from_env)?;
     let wallet: PrivateKeySigner = privkey
         .parse()
         .map_err(|e| format!("invalid private key: {e}"))?;
     let signer = wallet.address();
-    let address = match account.map(str::trim).filter(|a| !a.is_empty()) {
+    let address = match account {
         Some(a) => a
             .parse::<alloy::primitives::Address>()
             .map_err(|_| format!("User must be the account's address (0x and 40 hex digits), not {a:?}"))?,
@@ -117,19 +122,27 @@ fn reconcile_restored() {
         .collect();
 
     for (id, t) in &open {
-        let Some(stop) = t.stop_oid else { continue };
-        let Ok(status) = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, stop)) else {
-            continue;
-        };
-        match stop_outcome(status.order.as_ref().map(|o| o.status.as_str())) {
-            StopOutcome::Resting | StopOutcome::Unknown => {}
-            StopOutcome::Fired => {
-                state::mark_closed(*id);
-                state::log_message(&format!("Hyperliquid: trade {id} ({}) was closed by its stop while Zorro was away", t.coin));
-            }
-            StopOutcome::Gone => {
-                state::forget_stop(*id);
-                state::log_message(&format!("Hyperliquid: the stop of trade {id} ({}) is no longer on the exchange", t.coin));
+        let exits = [(t.stop_oid, "stop", true), (t.tp_oid, "take-profit", false)];
+        for (oid, name, is_stop) in exits {
+            let Some(oid) = oid else { continue };
+            let Ok(status) = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, oid)) else {
+                continue;
+            };
+            match stop_outcome(status.order.as_ref().map(|o| o.status.as_str())) {
+                StopOutcome::Resting | StopOutcome::Unknown => {}
+                StopOutcome::Fired => {
+                    book_exit(*id, t, oid);
+                    state::log_message(&format!("Hyperliquid: trade {id} ({}) was closed by its {name} while Zorro was away", t.coin));
+                }
+                StopOutcome::Gone if state::get_trade(*id).is_some_and(|n| !n.closed) => {
+                    if is_stop {
+                        state::forget_stop(*id);
+                    } else {
+                        state::forget_tp(*id);
+                    }
+                    state::log_message(&format!("Hyperliquid: the {name} of trade {id} ({}) is no longer on the exchange", t.coin));
+                }
+                StopOutcome::Gone => {}
             }
         }
     }
@@ -396,6 +409,8 @@ pub fn place_order(
     stop_dist: f64,
 ) -> Result<(i32, f64, i32), String> {
     let plugin = state::get().ok_or("not logged in")?;
+    // SET_TAKEPROFIT holds for the next entry only, filled or not.
+    let take_profit = if closing { None } else { state::take_take_profit() };
     if amount == 0 {
         return Err("amount must be nonzero".to_string());
     }
@@ -546,7 +561,7 @@ filled, and Zorro only keeps polling a GTC order, so it would never see the slic
             }
             // A stop only means something once there is a fill to protect.
             if stop_dist > 0.0 {
-                match place_stop(symbol, is_buy, fill_sz, price, stop_dist) {
+                match place_exit(symbol, is_buy, fill_sz, price, stop_dist, Exit::Stop) {
                     Ok(stop_oid) => {
                         state::set_stop_oid(zorro_id, stop_oid);
                         state::log_message(&format!(
@@ -559,6 +574,17 @@ filled, and Zorro only keeps polling a GTC order, so it would never see the slic
                     Err(e) => {
                         state::log_message(&format!("!! trade {zorro_id} has NO STOP: {e}"))
                     }
+                }
+            }
+            if let Some(distance) = take_profit {
+                match place_exit(symbol, is_buy, fill_sz, price, distance, Exit::TakeProfit) {
+                    Ok(tp_oid) => {
+                        state::set_tp_oid(zorro_id, tp_oid);
+                        state::log_message(&format!(
+                            "take-profit for trade {zorro_id}: {symbol} {distance} away from {price}"
+                        ));
+                    }
+                    Err(e) => state::log_message(&format!("!! trade {zorro_id} has NO TAKE-PROFIT: {e}")),
                 }
             }
             Ok((zorro_id, price, to_lots(fill_sz, lot)))
@@ -838,7 +864,7 @@ pub fn cancel_order(zorro_id: i32) -> Result<(), String> {
         return twap::stop(zorro_id, &info);
     }
 
-    cancel_stop(&info.coin, zorro_id);
+    cancel_exits(&info.coin, zorro_id);
     cancel_oid(&info.coin, info.oid)
 }
 
@@ -855,7 +881,8 @@ pub fn cancel_all() -> Result<usize, String> {
         .into_iter()
         .filter_map(state::get_trade)
         .filter(|t| !t.closed)
-        .filter_map(|t| t.stop_oid)
+        .flat_map(|t| [t.stop_oid, t.tp_oid])
+        .flatten()
         .collect();
     let mut cancelled = 0;
     let mut failed = Vec::new();
@@ -908,24 +935,29 @@ fn cancel_oid(symbol: &str, oid: u64) -> Result<(), String> {
 /// Why this matters: Zorro's own stops are virtual. It watches the price
 /// and sends a close when the level is hit, which protects nothing if Zorro
 /// is not running. This one lives on the exchange.
-fn place_stop(
+fn place_exit(
     symbol: &str,
     entry_is_buy: bool,
     sz: f64,
     entry_price: f64,
     stop_dist: f64,
+    exit: Exit,
 ) -> Result<u64, String> {
     let plugin = state::get().ok_or("not logged in")?;
+    let name = exit.name();
+    // A stop sits on the losing side of the entry, a take-profit on the
+    // winning side.
+    let toward_loss = if exit == Exit::Stop { entry_is_buy } else { !entry_is_buy };
     let response = runtime::get().block_on(async {
         let asset = resolve_asset(&plugin.info_client, symbol).await?;
-        let raw_trigger = if entry_is_buy {
+        let raw_trigger = if toward_loss {
             entry_price - stop_dist
         } else {
             entry_price + stop_dist
         };
         if raw_trigger <= 0.0 {
             return Err(format!(
-                "stop distance {stop_dist} puts the trigger at or below zero"
+                "{name} distance {stop_dist} puts the trigger at or below zero"
             ));
         }
         let trigger_px = assets::round_price(raw_trigger, &asset, Rounding::Nearest);
@@ -933,11 +965,15 @@ fn place_stop(
         // Triggering is what decides the fill, so the limit only has to be
         // loose enough not to block it. Past the trigger by the same
         // distance leaves room for the gap that set the stop off.
+        // The limit only has to be loose enough not to block the fill. A
+        // stop's goes past the trigger by the same distance again, for the
+        // gap that set it off; a take-profit's is the entry price, so it
+        // never closes at a loss.
         let limit_px = assets::round_price(
-            if entry_is_buy {
-                raw_trigger - stop_dist
-            } else {
-                raw_trigger + stop_dist
+            match (exit, entry_is_buy) {
+                (Exit::Stop, true) => raw_trigger - stop_dist,
+                (Exit::Stop, false) => raw_trigger + stop_dist,
+                (Exit::TakeProfit, _) => entry_price,
             }
             .max(0.0),
             &asset,
@@ -955,18 +991,18 @@ fn place_stop(
             order_type: ClientOrder::Trigger(ClientTrigger {
                 is_market: true,
                 trigger_px,
-                tpsl: "sl".to_string(),
+                tpsl: exit.tpsl().to_string(),
             }),
         };
         plugin
             .exchange_client
             .order(order, None)
             .await
-            .map_err(|e| format!("stop request failed: {e}"))
+            .map_err(|e| format!("{name} request failed: {e}"))
     })?;
 
     let data = match response {
-        ExchangeResponseStatus::Err(e) => return Err(format!("stop rejected: {e}")),
+        ExchangeResponseStatus::Err(e) => return Err(format!("{name} rejected: {e}")),
         ExchangeResponseStatus::Ok(r) => r.data,
     };
     match data.and_then(|d| d.statuses.into_iter().next()) {
@@ -974,9 +1010,102 @@ fn place_stop(
         Some(ExchangeDataStatus::Resting(order)) => Ok(order.oid),
         // Already past the level when it landed, so it fired immediately.
         Some(ExchangeDataStatus::Filled(order)) => Ok(order.oid),
-        Some(ExchangeDataStatus::Error(e)) => Err(format!("stop error: {e}")),
-        other => Err(format!("unexpected stop status: {other:?}")),
+        Some(ExchangeDataStatus::Error(e)) => Err(format!("{name} error: {e}")),
+        other => Err(format!("unexpected {name} status: {other:?}")),
     }
+}
+
+/// The exit orders the plugin rests on the exchange for a trade.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Exit {
+    Stop,
+    TakeProfit,
+}
+
+impl Exit {
+    fn name(self) -> &'static str {
+        match self {
+            Exit::Stop => "stop",
+            Exit::TakeProfit => "take-profit",
+        }
+    }
+
+    fn tpsl(self) -> &'static str {
+        match self {
+            Exit::Stop => "sl",
+            Exit::TakeProfit => "tp",
+        }
+    }
+}
+
+/// How often a filled trade's exit orders are checked for having fired.
+/// `BrokerTrade` is polled every tick for every trade, and each check is a
+/// request per exit order.
+const EXIT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When each trade's exits were last checked. Not journalled: a new
+/// process checks at once.
+static EXIT_CHECKED: std::sync::Mutex<Option<std::collections::HashMap<i32, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+
+/// Forgets when exits were last checked, so the next poll checks at once.
+#[cfg(test)]
+pub(crate) fn forget_exit_checks() {
+    *EXIT_CHECKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Whether a stop or take-profit of the open trade `zorro_id` has fired on
+/// the exchange, and if so retires the trade at the exit's fill. Zorro did
+/// not send that close, so `BrokerTrade` is the only way it learns of it.
+fn check_exits(zorro_id: i32, info: &state::TradeInfo) {
+    if info.pending || (info.stop_oid.is_none() && info.tp_oid.is_none()) {
+        return;
+    }
+    {
+        let mut guard = EXIT_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let last = guard.get_or_insert_with(Default::default);
+        if last.get(&zorro_id).is_some_and(|at| at.elapsed() < EXIT_CHECK_EVERY) {
+            return;
+        }
+        last.insert(zorro_id, std::time::Instant::now());
+    }
+    let Some(plugin) = state::get() else { return };
+    for (oid, name) in [(info.stop_oid, "stop"), (info.tp_oid, "take-profit")] {
+        let Some(oid) = oid else { continue };
+        let Ok(status) = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, oid)) else {
+            continue;
+        };
+        if stop_outcome(status.order.as_ref().map(|o| o.status.as_str())) == StopOutcome::Fired {
+            book_exit(zorro_id, info, oid);
+            state::log_message(&format!("Hyperliquid: trade {zorro_id} ({}) was closed by its {name}", info.coin));
+            // The other exit goes with the position; cancel it if it lingers.
+            cancel_exits(&info.coin, zorro_id);
+            return;
+        }
+    }
+}
+
+/// Retires a trade at the fill of its exit order `oid`: price, gross profit
+/// and fee from the fills feed, or the last price if it has none yet.
+fn book_exit(zorro_id: i32, info: &state::TradeInfo, oid: u64) {
+    let fills = state::get()
+        .and_then(|p| runtime::get().block_on(p.info_client.user_fills(p.address)).ok())
+        .unwrap_or_default();
+    let (mut sz, mut notional, mut fee) = (0.0, 0.0, 0.0);
+    for f in fills.iter().filter(|f| f.oid == oid) {
+        let (s, px) = (f.sz.parse::<f64>().unwrap_or(0.0), f.px.parse::<f64>().unwrap_or(0.0));
+        sz += s;
+        notional += s * px;
+        fee += fee_split(f.fee.parse().unwrap_or(0.0), px, &f.fee_token).0;
+    }
+    let price = if sz > 0.0 {
+        notional / sz
+    } else {
+        asset_price(&info.coin).unwrap_or(info.entry_price)
+    };
+    let direction = if info.is_buy { 1.0 } else { -1.0 };
+    let closed = if sz > 0.0 { sz.min(info.remaining_sz) } else { info.remaining_sz };
+    state::mark_exited(zorro_id, price, direction * (price - info.entry_price) * closed, fee);
 }
 
 /// Cancels a trade's stop, if it still has one resting.
@@ -984,15 +1113,15 @@ fn place_stop(
 /// A stop outliving its position is not harmless: reduce-only or not, it
 /// stays live on the exchange and would act on whatever position exists
 /// when it triggers.
-fn cancel_stop(symbol: &str, zorro_id: i32) {
-    let Some(oid) = state::take_stop_oid(zorro_id) else {
-        return;
-    };
-    match cancel_oid(symbol, oid) {
-        Ok(()) => state::log_message(&format!("stop for trade {zorro_id} cancelled")),
-        // Normal for a reduce-only stop: the exchange retires it with the
-        // position it protected, so there is nothing left to cancel.
-        Err(e) => state::log_message(&format!("stop for trade {zorro_id} already gone ({e})")),
+fn cancel_exits(symbol: &str, zorro_id: i32) {
+    for (oid, name) in [(state::take_stop_oid(zorro_id), "stop"), (state::take_tp_oid(zorro_id), "take-profit")] {
+        let Some(oid) = oid else { continue };
+        match cancel_oid(symbol, oid) {
+            Ok(()) => state::log_message(&format!("{name} for trade {zorro_id} cancelled")),
+            // Normal for a reduce-only exit: the exchange retires it with
+            // the position it protected, so there is nothing left to cancel.
+            Err(e) => state::log_message(&format!("{name} for trade {zorro_id} already gone ({e})")),
+        }
     }
 }
 
@@ -1107,7 +1236,7 @@ retired with the trade as lost ({})",
     }
     // Flat now, so its stop has nothing left to protect.
     if remaining <= 0.0 {
-        cancel_stop(&symbol, trade_id);
+        cancel_exits(&symbol, trade_id);
     }
 
     Ok(CloseOutcome { symbol, price, fill, profit, cost, fee, remaining })
@@ -1413,9 +1542,19 @@ pub fn trade_status(zorro_id: i32) -> Option<(f64, f64, f64, f64, i32)> {
 
     // -1 = completely closed. Hyperliquid reports a filled order as "filled"
     // forever, so the flag is the only way Zorro learns the trade is gone.
+    if !info.closed {
+        check_exits(zorro_id, &info);
+    }
+    let info = state::get_trade(zorro_id)?;
     if info.closed {
         // Costs survive the close: Zorro books them when it retires the trade.
-        return Some((info.entry_price, info.entry_price, -info.total_fees(), 0.0, -1));
+        // A trade an exit order closed carries that exit's price and profit;
+        // one Zorro closed itself was already booked through BrokerSell2.
+        let (close, profit) = match info.exit_price {
+            Some(px) => (px, info.exit_profit),
+            None => (info.entry_price, 0.0),
+        };
+        return Some((info.entry_price, close, -info.total_fees(), profit, -1));
     }
 
     let status = runtime::get()
@@ -1511,6 +1650,9 @@ mod unknown_order_tests {
             close_fees: 0.0,
             pending_close_oids: Vec::new(),
             stop_oid: None,
+            tp_oid: None,
+            exit_price: None,
+            exit_profit: 0.0,
             pending,
             twap_id: None,
             twap_running: false,

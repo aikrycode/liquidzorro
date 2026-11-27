@@ -459,3 +459,96 @@ fn a_market_order_refused_as_far_from_the_oracle_is_sent_closer() {
     state::set_order_type(1);
     assert!(limit.is_err());
 }
+
+#[test]
+fn a_take_profit_rests_on_the_winning_side() {
+    let _s = mock::session();
+    state::set_take_profit(Some(100.0));
+    let (long, _, fill) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    let t = state::get_trade(long).unwrap();
+    let (stop, tp) = (t.stop_oid.expect("a stop"), t.tp_oid.expect("a take-profit"));
+    let (tp_trigger, stop_trigger) = mock::with(|ex| (ex.orders[&tp].px, ex.orders[&stop].px));
+    assert!((tp_trigger - 2100.0).abs() < 1.0, "above a long: {tp_trigger}");
+    assert!((stop_trigger - 1800.0).abs() < 1.0, "below a long: {stop_trigger}");
+    assert!(mock::logged("take-profit for trade"));
+    close_trade(long, fill, 0.0).expect("close");
+    assert!(!mock::with(|ex| ex.open_orders()).contains(&tp), "the take-profit outlived its trade");
+
+    // One entry only: the next has none.
+    let (short, _, _) = place_order(PERP, -eth_lots(15.0), 0.0, false, 0.0).expect("short");
+    assert!(state::get_trade(short).unwrap().tp_oid.is_none());
+    state::set_take_profit(Some(100.0));
+    let (short2, _, short_fill) = place_order(PERP, -eth_lots(15.0), 0.0, false, 0.0).expect("short");
+    let tp2 = state::get_trade(short2).unwrap().tp_oid.unwrap();
+    assert!((mock::with(|ex| ex.orders[&tp2].px) - 1900.0).abs() < 1.0, "below a short");
+
+    let _ = short_fill;
+}
+
+#[test]
+fn a_take_profit_beyond_zero_is_refused_but_the_trade_stands() {
+    let _s = mock::session();
+    state::set_take_profit(Some(5000.0));
+    let (short, _, _) = place_order(PERP, -eth_lots(15.0), 0.0, false, 0.0).expect("short");
+    assert!(state::get_trade(short).unwrap().tp_oid.is_none());
+    assert!(mock::logged("NO TAKE-PROFIT"));
+}
+
+#[test]
+fn a_take_profit_that_fires_while_zorro_runs_closes_the_trade_in_profit() {
+    let _s = mock::session();
+    state::set_take_profit(Some(100.0));
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    let t = state::get_trade(id).unwrap();
+    mock::set_mid(PERP, 2100.0);
+    mock::trigger(t.tp_oid.unwrap());
+
+    let (open, close, cost, profit, lots) = trade_status(id).unwrap();
+    assert_eq!(lots, -1, "Zorro is told the trade closed");
+    assert_eq!((open, close), (2000.0, 2100.0));
+    assert!(profit > 0.7 && cost < 0.0, "{profit} {cost}");
+    assert!(mock::logged("was closed by its take-profit"));
+    assert!(!mock::with(|ex| ex.open_orders()).contains(&t.stop_oid.unwrap()), "the stop lingers");
+    assert_eq!(trade_status(id).unwrap().3, profit, "the exit is reported the same every poll");
+}
+
+#[test]
+fn a_stop_that_fires_while_zorro_runs_closes_the_trade_at_a_loss() {
+    let _s = mock::session();
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    assert_eq!(trade_status(id).unwrap().4, eth_lots(15.0));
+    let polled = mock::with(|ex| ex.count("orderStatus"));
+    trade_status(id).unwrap();
+    assert_eq!(mock::with(|ex| ex.count("orderStatus")), polled + 1, "exits are not asked about every poll");
+
+    mock::set_mid(PERP, 1800.0);
+    mock::trigger(state::get_trade(id).unwrap().stop_oid.unwrap());
+    forget_exit_checks();
+    let (_, close, _, profit, lots) = trade_status(id).unwrap();
+    assert_eq!((close, lots), (1800.0, -1));
+    assert!(profit < 0.0);
+}
+
+#[test]
+fn a_take_profit_that_fired_while_away_is_booked_at_its_fill() {
+    let _s = mock::session();
+    state::set_take_profit(Some(100.0));
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("long");
+    mock::set_mid(PERP, 2100.0);
+    mock::trigger(state::get_trade(id).unwrap().tp_oid.unwrap());
+    mock::restart();
+    assert!(mock::logged("was closed by its take-profit while Zorro was away"));
+    let (_, close, _, profit, lots) = trade_status(id).unwrap();
+    assert_eq!((close, lots), (2100.0, -1));
+    assert!(profit > 0.0);
+}
+
+#[test]
+fn cancelling_everything_keeps_the_take_profits_of_open_trades() {
+    let _s = mock::session();
+    state::set_take_profit(Some(100.0));
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("long");
+    let tp = state::get_trade(id).unwrap().tp_oid.unwrap();
+    assert_eq!(cancel_all(), Ok(0));
+    assert_eq!(mock::with(|ex| ex.open_orders()), vec![tp]);
+}

@@ -100,6 +100,7 @@ python tests/zorro/zorrorun.py --deploy unit probe restart spot:27 perp:58
   - `live:<test>` is one of the live tests;
   - `probe` logs in through Zorro and prices one asset, with no orders;
   - `restart` runs `HyperliquidRestartTest` in two Zorro processes, one after the other: the first opens a trade and quits, the second resumes and closes it;
+  - `agent` approves a fresh API wallet for the account and runs the probe logged in through it: the account's address in Login, and only the wallet's key in Zorro's environment (`HL_TESTNET_AGENT_KEY`, used on testnet when Login is set and Password blank);
   - `spot` and `perp` are the stress tests in `examples/`, and they trade on testnet.
 
   `:<n>` is the number of checks that must pass. The exit code is 0 only if every stage passed.
@@ -110,13 +111,18 @@ python tests/zorro/zorrorun.py --deploy unit probe restart spot:27 perp:58
 
 `python -m unittest discover -s tests/zorro` tests the runner itself, with no Zorro.
 
+### In CI
+
+`.github/workflows/build.yml` runs the offline tests and builds both DLLs on every push and pull request, with the SDK checked out beside the plugin at a pinned commit. A `v*` tag also publishes the DLLs, the asset list and the examples as a release.
+
 ## Implementation notes
 
 - **API wallets:** with an address in User, the key signs and everything is read from that address. At login the plugin asks the exchange the key's `userRole`, which must be `agent` for that account; `extraAgents` would not do, as it leaves out the unnamed wallet.
 - **Trade ids** start at 100000 (Zorro wants at least six digits) and go on from the journal's last id after a restart, so a new trade never repeats an old one's id.
 - **The journal** is `Data\Hyperliquid_<network>_<address>.trades.json`, written to a side file and renamed over the old one, so a crash mid-write leaves the previous book. Only a new process reads it; a re-login within one keeps the book in memory, and a login to another account or network drops it.
 - **The restart check** asks the exchange about each restored trade's stop (open, triggered, or gone) and, for perps, whether the position is now flat. It retires a flat perp's trades only when they all point the same way.
-- **Stops** are reduce-only stop-market orders on the exchange. A close cancels its trade's stop; the exchange usually retires it with the position first, which the log reports as "already gone".
+- **Stops and take-profits** are reduce-only trigger orders on the exchange (`sl` and `tp`). A close cancels both; the exchange usually retires them with the position first, which the log reports as "already gone". A take-profit's limit is the entry price, so it never closes at a loss.
+- **An exit that fired** is found by `BrokerTrade`, which asks about a trade's exit orders at most every 5 seconds and retires the trade at the exit's fills, reporting their price and profit.
 - **Spot buys** pay their fee in the coin, so the trade is booked net of it; a close sells whole size steps and books any unsellable sliver as lost with the trade.
 - **Fees** come from the fills feed, which can index a fill after the order reports it; the plugin retries the lookup, and books a late close fee on a later poll.
 - **Prices without the feed** come from one `all_mids` request a second, shared by every asset.
