@@ -60,7 +60,7 @@ RESTART = "HyperliquidRestartTest"
 TIMEOUTS = {"HyperliquidProbe": 5, RESTART: 10, "HyperliquidStressTest": 55, "HyperliquidPerpStressTest": 75}
 DEFAULT_TIMEOUT = 75
 # Live tests that clear what a cut-short run leaves on the exchange.
-CLEANUP = ["cancels_leftover_orders", "stops_leftover_twaps", "flattens_leftover_balance"]
+CLEANUP = ["cancels_leftover_orders", "stops_leftover_twaps", "flattens_leftover_balance", "flattens_leftover_perps"]
 # A session is over when its "Logout.." has been followed by this much quiet.
 SETTLE_S = 15
 KEY_ENV = "HL_TESTNET_PRIVKEY"

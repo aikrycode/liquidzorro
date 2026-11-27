@@ -8,6 +8,7 @@
 
 use std::env;
 
+use alloy::primitives::Address;
 use alloy::signers::local::PrivateKeySigner;
 use hyperliquid_rust_sdk::{
     BaseUrl, CandlesSnapshotResponse, ClientCancelRequest, ClientLimit, ClientModifyRequest, ClientOrder,
@@ -26,12 +27,30 @@ const TESTNET_PRIVKEY_ENV: &str = "HL_TESTNET_PRIVKEY";
 /// `[Trade]` cycle within one Zorro process reconnects with whatever
 /// credentials and network are set at that point.
 pub fn login(privkey: Option<&str>, base_url: BaseUrl) -> Result<alloy::primitives::Address, String> {
+    login_as(privkey, None, base_url)
+}
+
+/// `login`, trading `account` when one is given: the key is then an API
+/// wallet ("agent") the account has approved. It signs the orders, and
+/// every balance, position and order is read from the account. An API
+/// wallet cannot withdraw, so a leaked key cannot take the funds out.
+pub fn login_as(
+    privkey: Option<&str>,
+    account: Option<&str>,
+    base_url: BaseUrl,
+) -> Result<alloy::primitives::Address, String> {
     let mainnet = matches!(base_url, BaseUrl::Mainnet);
     let privkey = choose_key(privkey, mainnet, env::var(TESTNET_PRIVKEY_ENV).ok())?;
     let wallet: PrivateKeySigner = privkey
         .parse()
         .map_err(|e| format!("invalid private key: {e}"))?;
-    let address = wallet.address();
+    let signer = wallet.address();
+    let address = match account.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => a
+            .parse::<alloy::primitives::Address>()
+            .map_err(|_| format!("User must be the account's address (0x and 40 hex digits), not {a:?}"))?,
+        None => signer,
+    };
 
     let (info_client, exchange_client) = runtime::get().block_on(async {
         let info_client = InfoClient::new(None, Some(base_url))
@@ -45,8 +64,20 @@ pub fn login(privkey: Option<&str>, base_url: BaseUrl) -> Result<alloy::primitiv
             .spot_meta()
             .await
             .map_err(|e| format!("spot_meta probe failed: {e}"))?;
+        if address != signer {
+            let body = format!(r#"{{"type":"userRole","user":"{signer:#x}"}}"#);
+            let reply = info_client
+                .http_client
+                .post("/info", body)
+                .await
+                .map_err(|e| format!("cannot ask the exchange whose API wallet the key is: {e}"))?;
+            check_agent(&reply, signer, address)?;
+        }
         Ok::<_, String>((info_client, exchange_client))
     })?;
+    if address != signer {
+        state::log_message(&format!("Hyperliquid: trading {address} with its API wallet {signer}"));
+    }
 
     match state::init(info_client, exchange_client, address, mainnet) {
         state::Carryover::None => {}
@@ -166,6 +197,43 @@ mod reconcile_tests {
         assert_eq!(stop_outcome(Some("canceled")), StopOutcome::Gone);
         assert_eq!(stop_outcome(Some("reduceOnlyCanceled")), StopOutcome::Gone);
         assert_eq!(stop_outcome(None), StopOutcome::Unknown);
+    }
+}
+
+/// Whether `signer` is an API wallet of `account`, from the exchange's
+/// `userRole` reply for `signer`: `{"role":"agent","data":{"user":...}}`.
+/// Checked at login so a wrong key fails there, with a reason, instead of
+/// at the first order. (`extraAgents` would not do: it leaves out the
+/// unnamed wallet.)
+fn check_agent(reply: &str, signer: Address, account: Address) -> Result<(), String> {
+    let role: serde_json::Value =
+        serde_json::from_str(reply).map_err(|e| format!("unreadable role of the key: {e}"))?;
+    let owner = role["data"]["user"].as_str().and_then(|u| u.parse::<Address>().ok());
+    match (role["role"].as_str(), owner) {
+        (Some("agent"), Some(owner)) if owner == account => Ok(()),
+        (Some("agent"), Some(owner)) => Err(format!(
+            "the key's address {signer} is an API wallet of {owner}, not of {account}"
+        )),
+        _ => Err(format!(
+            "the key's address {signer} is not an API wallet of {account}: approve it on Hyperliquid under API, or leave User blank to trade the key's own account"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::check_agent;
+    use alloy::primitives::Address;
+
+    #[test]
+    fn only_the_accounts_own_api_wallet_may_trade_it() {
+        let (signer, account, other) = (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+        let of = |owner: Address| format!(r#"{{"role":"agent","data":{{"user":"{owner:#x}"}}}}"#);
+        assert_eq!(check_agent(&of(account), signer, account), Ok(()));
+        assert!(check_agent(&of(other), signer, account).unwrap_err().contains("not of"));
+        assert!(check_agent(r#"{"role":"user"}"#, signer, account).unwrap_err().contains("not an API wallet"));
+        assert!(check_agent(r#"{"role":"missing"}"#, signer, account).is_err());
+        assert!(check_agent("oops", signer, account).is_err());
     }
 }
 
@@ -394,31 +462,55 @@ filled, and Zorro only keeps polling a GTC order, so it would never see the slic
             other => other,
         };
         let tif = time_in_force(order_type, limit > 0.0)?;
-        let limit_px = if limit > 0.0 {
-            // An unrounded price straight from Zorro is rejected as invalid.
-            // Rounded away from the book, so a post-only order rounding into
-            // the other side is not refused for it.
-            assets::round_price(limit, &asset, Rounding::passive(is_buy))
-        } else {
-            marketable_price(&plugin.info_client, symbol, &asset, is_buy, 0.05).await?
-        };
-
-        let order = ClientOrderRequest {
-            asset: symbol.to_string(),
-            is_buy,
-            reduce_only: closing && asset.is_perp(),
-            limit_px,
-            sz,
-            cloid: None,
-            order_type: ClientOrder::Limit(ClientLimit {
-                tif: tif.to_string(),
-            }),
-        };
-        let response = plugin
-            .exchange_client
-            .order(order, None)
-            .await
-            .map_err(|e| format!("order request failed: {e}"))?;
+        // A market order is sent at a price past the book by the slippage.
+        // Hyperliquid also refuses a perp order priced too far from its
+        // oracle, and a testnet book can sit well off the oracle: kPEPE's
+        // bid ran 10% under it, so a sell 5% under the bid could not close.
+        // Such an order is sent again closer to the book, last at the best
+        // price itself.
+        let slippages: &[f64] = if limit > 0.0 { &[0.0] } else { &MARKET_SLIPPAGES };
+        let mut sent = None;
+        for (attempt, &slippage) in slippages.iter().enumerate() {
+            let limit_px = if limit > 0.0 {
+                // An unrounded price straight from Zorro is rejected as invalid.
+                // Rounded away from the book, so a post-only order rounding into
+                // the other side is not refused for it.
+                assets::round_price(limit, &asset, Rounding::passive(is_buy))
+            } else {
+                marketable_price(&plugin.info_client, symbol, &asset, is_buy, slippage).await?
+            };
+            let order = ClientOrderRequest {
+                asset: symbol.to_string(),
+                is_buy,
+                reduce_only: closing && asset.is_perp(),
+                limit_px,
+                sz,
+                cloid: None,
+                order_type: ClientOrder::Limit(ClientLimit {
+                    tif: tif.to_string(),
+                }),
+            };
+            let response = plugin
+                .exchange_client
+                .order(order, None)
+                .await
+                .map_err(|e| format!("order request failed: {e}"))?;
+            let retry = attempt + 1 < slippages.len() && too_far_from_oracle(&response);
+            sent = Some((limit_px, response));
+            if !retry {
+                break;
+            }
+            state::log_message(&format!(
+                "{symbol}: price too far from the oracle at {:.1}% slippage; trying closer to the book",
+                slippage * 100.0
+            ));
+        }
+        let (limit_px, response) = sent.ok_or("no order was sent")?;
+        if limit <= 0.0 && too_far_from_oracle(&response) {
+            return Err(format!(
+                "{symbol}'s book is too far from its oracle price for Hyperliquid to take a market order, even at the best price; nothing was sent through. Try again once the book is back near the oracle, or use a limit order"
+            ));
+        }
         Ok::<_, String>((sz, limit_px, asset.is_perp(), response))
     })?;
 
@@ -680,6 +772,22 @@ pub(crate) async fn resolve_asset(info: &InfoClient, symbol: &str) -> Result<Ass
 /// a market buy failed on a pair quoting 3323 / 3390. Crossing the best
 /// offer and then adding slippage is what makes the order marketable; the
 /// slippage only has to cover the book moving between the read and the fill.
+/// Slippages a market order is tried at, in turn, while the exchange
+/// refuses its price as too far from the oracle.
+const MARKET_SLIPPAGES: [f64; 3] = [0.05, 0.01, 0.0];
+
+/// Whether the exchange refused an order for its distance from the oracle.
+fn too_far_from_oracle(response: &ExchangeResponseStatus) -> bool {
+    match response {
+        ExchangeResponseStatus::Ok(r) => r.data.as_ref().is_some_and(|d| {
+            d.statuses
+                .iter()
+                .any(|s| matches!(s, ExchangeDataStatus::Error(e) if e.contains("too far from oracle")))
+        }),
+        ExchangeResponseStatus::Err(e) => e.contains("too far from oracle"),
+    }
+}
+
 async fn marketable_price(
     info: &InfoClient,
     symbol: &str,

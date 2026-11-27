@@ -77,6 +77,9 @@ fn a_login_with_no_key_fails_before_the_network() {
     assert_eq!(unsafe { BrokerLogin(p(&user), null_mut(), p(&real), null_mut()) }, 0);
     let bad = c("not a key");
     assert_eq!(unsafe { BrokerLogin(p(&user), p(&bad), p(&demo), null_mut()) }, 0);
+    let (key, not_an_address) = (c(&mock::key()), c("my account"));
+    assert_eq!(unsafe { BrokerLogin(p(&not_an_address), p(&key), p(&demo), null_mut()) }, 0);
+    assert!(mock::logged("User must be the account's address"));
     if let Some(k) = saved {
         std::env::set_var("HL_TESTNET_PRIVKEY", k);
     }

@@ -213,6 +213,44 @@ fn a_trade_closed_while_away_is_retired_at_the_next_start() {
     assert_eq!(lots, -1, "Zorro is not told the trade closed");
 }
 
+/// An API wallet trades the account that approved it. The account's key
+/// approves a fresh wallet (replacing the account's unnamed one, if any),
+/// which then logs in with the account as User, reads its balance and
+/// makes one perp round trip at the minimum size. The new key is never
+/// printed.
+#[test]
+#[ignore]
+fn an_api_wallet_trades_for_its_account() {
+    let account = login(None, BaseUrl::Testnet).expect("login with the account's key");
+    let (own_balance, _, _) = account_balance().expect("balance");
+    let plugin = state::get().unwrap();
+    let (agent_key, approved) = runtime::get()
+        .block_on(plugin.exchange_client.approve_agent(None))
+        .expect("approve an API wallet");
+    assert!(matches!(approved, ExchangeResponseStatus::Ok(_)), "not approved: {approved:?}");
+    let agent_key = format!("{agent_key:#x}");
+
+    state::forget_process();
+    let as_agent = login_as(Some(&agent_key), Some(&format!("{account:#x}")), BaseUrl::Testnet)
+        .expect("the API wallet logs in for the account");
+    assert_eq!(as_agent, account);
+    let (balance, _, _) = account_balance().expect("balance as the API wallet");
+    assert!((balance - own_balance).abs() < 1.0, "not the account's balance: {balance} vs {own_balance}");
+
+    let price = asset_price(TEST_PERP).expect("price");
+    set_leverage(TEST_PERP, 1).expect("1x");
+    let amount = (minimum_qty(price) * AMOUNT_SCALE).round() as i32;
+    let (id, _, fill) = place_order(TEST_PERP, amount, 0.0, false, 0.0).expect("the API wallet's order");
+    assert!(fill != 0);
+    close_trade(id, fill, 0.0).expect("close");
+    assert_eq!(net_position(TEST_PERP), Some(0.0));
+
+    state::forget_process();
+    let stranger = format!("{:#x}", alloy::primitives::Address::repeat_byte(0x5a));
+    let refused = login_as(Some(&agent_key), Some(&stranger), BaseUrl::Testnet);
+    assert!(refused.unwrap_err().contains("not of"), "a key used for another account");
+}
+
 /// EXPORT_ASSETS writes every perp and spot pair, with the same lot and
 /// PIP the plugin trades with. No orders.
 #[test]
@@ -584,6 +622,29 @@ fn flattens_leftover_balance() {
     if held == 0.0 {
         println!("no {base_token} balance to flatten");
     }
+}
+
+/// Cleanup: closes every perp position left open, with reduce-only market
+/// orders, as a cut-short run can leave one.
+#[test]
+#[ignore]
+fn flattens_leftover_perps() {
+    login(None, BaseUrl::Testnet).expect("login should succeed");
+    let plugin = state::get().unwrap();
+    let user_state = runtime::get().block_on(plugin.info_client.user_state(plugin.address)).expect("positions");
+    for p in &user_state.asset_positions {
+        let coin = p.position.coin.clone();
+        let szi: f64 = p.position.szi.parse().unwrap_or(0.0);
+        if szi == 0.0 {
+            continue;
+        }
+        let lots = (szi / lot_size(&coin).expect("lot")).round() as i32;
+        let result = place_order(&coin, -lots, 0.0, true, 0.0);
+        println!("close {coin} {szi}: {result:?}");
+    }
+    let left = runtime::get().block_on(plugin.info_client.user_state(plugin.address)).expect("positions");
+    let open: Vec<_> = left.asset_positions.iter().filter(|p| p.position.szi.parse::<f64>().unwrap_or(0.0) != 0.0).map(|p| p.position.coin.clone()).collect();
+    assert!(open.is_empty(), "still open: {open:?}");
 }
 
 /// Zorro sends SET_LEVERAGE before every order with no SET_SYMBOL, so a
@@ -1218,4 +1279,3 @@ fn stops_leftover_twaps() {
     assert!(running_twaps().is_empty(), "a TWAP is still running");
     assert!(net_position(TEST_PERP).unwrap().abs() < 1e-9, "flat");
 }
-

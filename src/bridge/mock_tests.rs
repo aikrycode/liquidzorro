@@ -406,3 +406,56 @@ fn a_dead_man_request_that_fails_leaves_it_off() {
     state::forget_process();
     assert!(set_deadman(60).unwrap_err().contains("not logged in"));
 }
+
+#[test]
+fn an_api_wallet_trades_the_account_that_approved_it() {
+    let _s = mock::session();
+    let account = mock::address();
+    let agent: alloy::primitives::Address =
+        mock::agent_key().parse::<alloy::signers::local::PrivateKeySigner>().unwrap().address();
+    let account_text = format!("{account:#x}");
+
+    let refused = mock::login_as(&mock::agent_key(), &account_text);
+    assert!(refused.unwrap_err().contains("not an API wallet"));
+    assert!(mock::login_as(&mock::agent_key(), "not an address").unwrap_err().contains("User must be"));
+
+    let other = format!("{:#x}", alloy::primitives::Address::repeat_byte(7));
+    mock::with(|ex| ex.agents.insert(format!("{agent:#x}"), other.clone()));
+    assert!(mock::login_as(&mock::agent_key(), &account_text).unwrap_err().contains("not of"));
+
+    mock::with(|ex| ex.agents.insert(format!("{agent:#x}"), account_text.clone()));
+    assert_eq!(mock::login_as(&mock::agent_key(), &account_text), Ok(account));
+    assert!(mock::logged("with its API wallet"));
+    assert_eq!(state::get().unwrap().address, account, "everything is read from the account");
+    account_balance().unwrap();
+    let asked = mock::with(|ex| ex.seen.iter().rev().find(|(k, _)| k == "clearinghouseState").unwrap().1["user"].clone());
+    assert_eq!(asked.as_str().unwrap().to_lowercase(), account_text);
+    place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("the API wallet signs an order");
+
+    // The account's own key needs no User, and the same address as User is fine.
+    assert_eq!(mock::login_as(&mock::key(), &account_text), Ok(account));
+    assert_eq!(mock::login_as(&mock::key(), " "), Ok(account));
+}
+
+#[test]
+fn a_market_order_refused_as_far_from_the_oracle_is_sent_closer() {
+    let _s = mock::session();
+    // The book sits 8% under the oracle: 5% under the bid is past the band.
+    mock::with(|ex| ex.oracle.insert(WHOLE_PERP.into(), 0.005 * 1.08));
+    let (id, _, fill) = place_order(WHOLE_PERP, 3000, 0.0, false, 0.0).expect("buy");
+    let out = close_trade(id, fill, 0.0).expect("the close is sent closer to the book");
+    assert_eq!(out.remaining, 0.0);
+    assert!(mock::logged("too far from the oracle at 5.0% slippage"));
+    assert_eq!(net_position(WHOLE_PERP), Some(0.0));
+    // A book past the band even at its best price: refused with the reason.
+    let (id, _, fill) = place_order(WHOLE_PERP, 3000, 0.0, false, 0.0).expect("buy");
+    mock::with(|ex| ex.oracle.insert(WHOLE_PERP.into(), 0.005 * 1.2));
+    let Err(refused) = close_trade(id, fill, 0.0) else { panic!("the close went through") };
+    assert!(refused.contains("too far from its oracle price"), "{refused}");
+    // A limit order is not repriced.
+    mock::with(|ex| ex.oracle.insert(WHOLE_PERP.into(), 0.01));
+    state::set_order_type(ORDER_TYPE_GTC);
+    let limit = place_order(WHOLE_PERP, 3000, 0.004, false, 0.0);
+    state::set_order_type(1);
+    assert!(limit.is_err());
+}

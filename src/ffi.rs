@@ -111,7 +111,9 @@ pub unsafe extern "C" fn BrokerLogin(
             return 1;
         }
         // Password field = private key; Real/Demo toggle = mainnet/testnet.
+        // User = the account's address when the key is its API wallet.
         let privkey = read_cstr(pwd);
+        let account = read_cstr(user);
         let is_mainnet = matches!(read_cstr(kind), Some(k) if k.eq_ignore_ascii_case("real"));
         let base_url = if is_mainnet {
             hyperliquid_rust_sdk::BaseUrl::Mainnet
@@ -122,7 +124,7 @@ pub unsafe extern "C" fn BrokerLogin(
             "Hyperliquid: logging in ({})...",
             if is_mainnet { "mainnet" } else { "testnet" }
         ));
-        match bridge::login(privkey, base_url) {
+        match bridge::login_as(privkey, account, base_url) {
             Ok(address) => {
                 state::log_message(&format!(
                     "Hyperliquid: login OK ({}), address={address}",

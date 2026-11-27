@@ -49,8 +49,9 @@ Every export is wrapped in a panic guard (`ffi::guard`). A Rust panic unwinding 
 
 | File | Role |
 | --- | --- |
-| `src/bridge/mock.rs` | A pretend Hyperliquid API on `localhost:3001`, with orders, fills, stops, positions and balances. Every figure in it is made up. |
-| `src/bridge/mock_tests.rs` | The bridge against that mock: orders, closes, stops, limits, leverage, history, export, cancel-all, restarts, TWAPs. |
+| `src/bridge/mock.rs` | A pretend Hyperliquid API on `localhost:3001`, with orders, fills, stops, positions, balances and API wallets, and an opt-in WebSocket that pushes mids and books. Every figure in it is made up. |
+| `src/bridge/mock_tests.rs` | The bridge against that mock: orders, closes, stops, limits, leverage, history, export, cancel-all, restarts, TWAPs, the dead-man's switch, API wallets. |
+| `src/feed_tests.rs` | The feed's rules, the feed against the mock's WebSocket (pushes, books, drops, restarts), and a few live ones. |
 | `src/ffi_tests.rs` | Every export called as Zorro calls it, against the mock, and before a login. |
 | `src/bridge/tests.rs` | `#[ignore]`d live tests against the real testnet; some trade. |
 | `tests/ffi_harness.rs` | Loads the built DLL and calls every export through its C signature, with no network. |
@@ -84,7 +85,7 @@ With `HL_TESTNET_PRIVKEY` set to a funded testnet key (see the main README's acc
 cargo test --lib -- --ignored --nocapture [name]
 ```
 
-Each test is named by what it checks. The read-only ones spend nothing; the trading ones place orders a little over Hyperliquid's $10 minimum and close them, losing only spread and fees. `cancels_leftover_orders`, `stops_leftover_twaps` and `flattens_leftover_balance` clear what an interrupted run left on the exchange.
+Each test is named by what it checks. The read-only ones spend nothing; the trading ones place orders a little over Hyperliquid's $10 minimum and close them, losing only spread and fees. `cancels_leftover_orders`, `stops_leftover_twaps`, `flattens_leftover_balance` (spot) and `flattens_leftover_perps` clear what an interrupted run left on the exchange.
 
 ### In Zorro, unattended
 
@@ -105,12 +106,13 @@ python tests/zorro/zorrorun.py --deploy unit probe restart spot:27 perp:58
 - **Settings** come from the repo's `.env`: `HL_TESTNET_PRIVKEY`, and `ZORRO_DIR` for the Zorro folder. The key reaches Zorro only through its environment, and keys and addresses are blanked in the output.
 - **Free Zorro ignores `-trade`,** so the runner does what a person would: it opens Zorro on the script, selects Hyperliquid and Demo, checks that Login and Password are blank, and presses [Trade]. It stops Zorro at once if it sees a mainnet login.
 - **Zorro must be closed first,** since it locks the DLL. `--close-zorro` closes it.
-- **A run cut short** is followed by the three cleanup tests above.
+- **A run cut short** is followed by the four cleanup tests above.
 
 `python -m unittest discover -s tests/zorro` tests the runner itself, with no Zorro.
 
 ## Implementation notes
 
+- **API wallets:** with an address in User, the key signs and everything is read from that address. At login the plugin asks the exchange the key's `userRole`, which must be `agent` for that account; `extraAgents` would not do, as it leaves out the unnamed wallet.
 - **Trade ids** start at 100000 (Zorro wants at least six digits) and go on from the journal's last id after a restart, so a new trade never repeats an old one's id.
 - **The journal** is `Data\Hyperliquid_<network>_<address>.trades.json`, written to a side file and renamed over the old one, so a crash mid-write leaves the previous book. Only a new process reads it; a re-login within one keeps the book in memory, and a login to another account or network drops it.
 - **The restart check** asks the exchange about each restored trade's stop (open, triggered, or gone) and, for perps, whether the position is now flat. It retires a flat perp's trades only when they all point the same way.

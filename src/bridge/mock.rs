@@ -25,6 +25,9 @@ pub const SPOT: &str = "PURR/USDC";
 pub const START_USDC: f64 = 1000.0;
 /// Taker fee rate the pretend account pays on every fill.
 pub const FEE_RATE: f64 = 0.0004;
+/// How far from its oracle the mock lets an order be priced. Hyperliquid's
+/// own band is not documented; this one only has to be crossable.
+pub const ORACLE_BAND: f64 = 0.10;
 
 #[derive(Clone)]
 pub struct Order {
@@ -67,6 +70,11 @@ pub struct Exchange {
     pub deadman_ok: bool,
     /// Whether a book subscription gets its first book. On by default.
     pub books: bool,
+    /// Oracle prices, where one sits off the mid; orders priced more than
+    /// `ORACLE_BAND` from it are refused, as Hyperliquid does.
+    pub oracle: HashMap<String, f64>,
+    /// API wallets and the account each trades for, as `userRole` answers.
+    pub agents: HashMap<String, String>,
 }
 
 impl Exchange {
@@ -88,6 +96,8 @@ impl Exchange {
             ws: false,
             deadman_ok: false,
             books: true,
+            agents: HashMap::new(),
+            oracle: HashMap::new(),
         }
     }
 
@@ -170,6 +180,18 @@ pub fn restart() {
     state::forget_process();
     super::forget_mids();
     super::login(Some(&key()), BaseUrl::Localhost).expect("login after the restart");
+}
+
+/// Logs in with `key` as an API wallet of `account`.
+pub fn login_as(key: &str, account: &str) -> Result<alloy::primitives::Address, String> {
+    state::forget_process();
+    super::forget_mids();
+    super::login_as(Some(key), Some(account), BaseUrl::Localhost)
+}
+
+/// A second key, for an API wallet.
+pub fn agent_key() -> String {
+    format!("0x{}", "43".repeat(32))
 }
 
 /// A key of no account, built here so no key-shaped string sits in the
@@ -406,6 +428,13 @@ fn info(ex: &mut Exchange, kind: &str, body: &Value) -> Option<Value> {
                 [{"n": 1, "px": s(px * 0.9995), "sz": "10"}],
                 [{"n": 1, "px": s(px * 1.0005), "sz": "10"}]]})
         }
+        "userRole" => {
+            let user = body["user"].as_str()?.to_lowercase();
+            match ex.agents.get(&user) {
+                Some(owner) => json!({"role": "agent", "data": {"user": owner}}),
+                None => json!({"role": "user"}),
+            }
+        }
         "twapHistory" => json!(ex.twaps),
         "userTwapSliceFills" => json!(ex.twap_fills),
         _ => return None,
@@ -513,6 +542,11 @@ fn place(ex: &mut Exchange, o: &Value, _: Option<()>) -> Value {
         order.px = o["t"]["trigger"]["triggerPx"].as_str().and_then(|p| p.parse().ok()).unwrap_or(px);
         ex.orders.insert(oid, order);
         return json!({"resting": {"oid": oid}});
+    }
+    if let Some(oracle) = ex.oracle.get(&coin) {
+        if (px / oracle - 1.0).abs() > ORACLE_BAND {
+            return json!({"error": "Price too far from oracle asset=12"});
+        }
     }
     let tif = o["t"]["limit"]["tif"].as_str().unwrap_or("Gtc");
     let crosses = if is_buy { px >= mid } else { px <= mid };
