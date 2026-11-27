@@ -45,6 +45,9 @@ liquidzorro.dll  (Rust cdylib, in Zorro's Plugin64\ folder)
 | `src/runtime.rs` | Owns the single lazily-started Tokio runtime used to drive the async SDK from Zorro's blocking calls. |
 | `src/assets.rs` | Resolves a symbol to the perp or spot universe and derives its lot, price step (`PIP`) and price rounding from the exchange's size decimals. |
 | `src/bridge/export.rs` | `EXPORT_ASSETS`: writes a Zorro asset list of every perp and spot pair from the exchange's own data. |
+| `src/journal.rs` | The trade book on disk, so a restarted Zorro can go on managing its trades (see [Restarting Zorro](#restarting-zorro)). |
+| `src/bridge/mock.rs` | Tests only: a pretend Hyperliquid API on `localhost:3001`, with orders, fills, positions and balances, so the order, account and restart paths run offline. |
+| `src/bridge/mock_tests.rs`, `src/ffi_tests.rs` | Offline tests against that mock, of the bridge and of every export as Zorro calls it. |
 | `tests/ffi_harness.rs` | Loads the compiled `liquidzorro.dll` dynamically and calls every export through its real C signature with real raw pointers and callback functions -- the only test that exercises the actual FFI boundary the way Zorro will, rather than calling our Rust functions directly. Network-free (runs with `cargo test`, no `--ignored` needed). |
 
 Every exported function in `ffi.rs` is also wrapped in a panic guard: since an unwinding Rust panic crossing an `extern "C"` boundary is undefined behavior, any unexpected panic is caught and turned into an ordinary failure return (logged via the error callback) instead of risking a crash of Zorro's whole process.
@@ -65,6 +68,10 @@ This is the exact sequence that worked when setting this project up. It walks th
    ```powershell
    $env:HL_TESTNET_PRIVKEY = "0x..."
    ```
+
+### Running the offline tests
+
+`cargo test` runs the offline suite with no key and no network. Most of it trades against a pretend exchange the tests start on `localhost:3001` (`src/bridge/mock.rs`), so that port must be free. `cargo llvm-cov --lib` measures what the suite covers.
 
 ### Running the live smoke tests
 
@@ -88,7 +95,8 @@ python tests/zorro/zorrorun.py --deploy unit probe spot:27 perp:58
   - `unit` is `cargo test`;
   - `live:<test>` is one of the `#[ignore]`d live tests;
   - `probe` logs in through Zorro and prices one asset, with no orders;
-  - `spot` and `perp` are the stress tests, and they trade on testnet.
+  - `spot` and `perp` are the stress tests, and they trade on testnet;
+  - `restart` runs `HyperliquidRestartTest` in two Zorro processes, one after the other: the first opens a trade and quits, and the second resumes it and closes it.
 
   `:<n>` is the number of checks that must pass. The exit code is 0 only if every stage passed.
 - **Settings** come from `.env`: `HL_TESTNET_PRIVKEY`, and `ZORRO_DIR` for the Zorro folder. The key reaches Zorro only through its environment, and keys and addresses are blanked in the output.
@@ -196,11 +204,23 @@ Zorro passes order sizes as a 32-bit count of lots, so one lot has to be a fract
 | `SET_LEVERAGE` | 140 | leverage, cross margin | the leverage, 0 if refused. Right after `SET_SYMBOL` it is set on that asset at once; otherwise on the asset of the next order |
 | `GET_POSITION` | 53 | asset symbol | signed position in lots, read from the exchange |
 | `SET_ORDERTYPE` | 157 | see above | the type |
-| `DO_CANCEL` | 301 | trade id | 1 if cancelled |
+| `DO_CANCEL` | 301 | trade id; `0` cancels every open order of the account, except the stops of open trades | 1 if cancelled; for `0`, the number cancelled |
 | `DO_MODIFY` | 2001 | `var[3]`: trade id, new limit, new lots (0 keeps the size) | 1 if the order rests at the new price, 0 if refused -- always for a move through the book |
 | `SET_TWAP` | 2002 | minutes, 5-1440; 0 off | the minutes, -1 if out of range |
 | `SET_DEADMAN` | 2003 | seconds, 30-86400; 0 off | the seconds, -1 if refused |
 | `EXPORT_ASSETS` | 4001 | file name, relative to Zorro's folder | the number of assets written, 0 on failure |
+
+### Restarting Zorro
+
+Zorro saves its open trades in `Data\<script>.trd` and resumes them when the script is started again. The plugin keeps its own record of the trades the same way, in `Data\Hyperliquid_<network>_<address>.trades.json`, one file per account and network, rewritten after every change. The first login of a new Zorro reads it back, so the resumed trades can be polled, closed and cancelled by the same ids as before.
+
+At that login the plugin checks the trades against the exchange, which kept trading while Zorro was down:
+
+- **A stop that fired** closes its trade, and Zorro books the trade as closed at its next poll.
+- **A stop that was cancelled** is dropped from its trade, which stays open.
+- **A perp trade whose position is now flat** was closed by hand, and is retired too, but only when every open trade of that coin is on the same side, since a long and a short of one coin net to flat while both are open.
+
+Deleting the file, or logging in to another account or network first, loses this record; the positions stay on the exchange.
 
 ### Exporting the asset list
 
@@ -216,7 +236,7 @@ Zorro passes order sizes as a 32-bit count of lots, so one lot has to be a fract
 ### Settings
 
 - `set(NFA|OFF)` -- lifts Zorro's NFA restrictions; Hyperliquid has none.
-- `SaveMode = 0` -- start each run from a clean slate; the plugin does not restore trades from an earlier session.
+- `SaveMode` -- the stress tests set `0` to start each run from a clean slate. Leave the default to have Zorro resume its open trades after a restart (see [Restarting Zorro](#restarting-zorro)).
 - `BarMode = 0; StartWeek = 10000; EndWeek = 72359;` -- crypto trades through the weekend, which Zorro otherwise treats as market closed.
 - 32-bit `Zorro.exe` with Lite-C (see Known Issues for 64-bit).
 
@@ -237,8 +257,9 @@ This address only ever changes in a signed commit -- before sending, check that 
 ## Known Issues
 
 - **Spot leftovers under one size step are lost:** a Hyperliquid spot buy pays its fee in the coin bought, so closing the trade always leaves a fraction of one size step that no order can sell. The plugin closes the trade anyway and books that fraction as a loss, because Hyperliquid sweeps such balances from the wallet -- on testnet within minutes, with nothing returned. On fine-stepped pairs this is a fraction of a cent; on PURR/USDC, which trades in whole coins, it is up to one coin (~$4.50) per trade. If the account already holds some of the coin, the close sells the whole step anyway and the shortfall comes out of those coins, so nothing is lost.
+- **The spot stress test needs $825 on the testnet account:** it refuses to start below its $750 floor plus the $75 it trades. The perp test needs $780. Fees and spot slivers wear the balance down a little each run; top it up from the testnet faucet.
 - **`HL_TESTNET_PRIVKEY` works on testnet only:** a blank Password falls back to it on Demo, but on Real the login fails with `mainnet needs the key in the Password field`. This keeps a run started with the key in its environment, and the account left on Real, from trading real funds.
-- **A Zorro restart loses the plugin's trades:** the plugin keeps open trades across a logout and login in the same Zorro session, but not across a restart of Zorro, so the strategies set `SaveMode = 0` and start flat. Positions and resting orders stay on the exchange and have to be closed there or by a new order.
+- **A trade closed by hand while Zorro was down is only noticed on perps:** at the next start the plugin retires a trade whose stop fired, or a perp trade whose position is flat. A spot trade sold by hand, or a perp position only partly closed, is still reported at its old size until Zorro closes it. See [Restarting Zorro](#restarting-zorro).
 - **64-bit Zorro needs Zorro S:** Zorro64 has no Lite-C compiler and runs only C++ strategies, and without a Zorro S licence it refuses to start them ("Error 063: C++ direct start requires Zorro S"), even precompiled. The plugin itself loads there and appears in the Broker dropdown. Without Zorro S, use the 32-bit `Zorro.exe` with Lite-C, which is verified end to end.
 - **TWAP entries (`SET_TWAP`) must be sent as GTC:** wrap the entry in `setf(TradeMode, TR_GTC)` ... `resf(TradeMode, TR_GTC)`. A TWAP starts with nothing filled, and Zorro only keeps polling a GTC order; sent any other way it would book 0 lots and never see the slices, so the plugin refuses it. TWAPs are perps only, at least $100, 5-1440 minutes, and carry no stop. A TWAP keeps slicing on the exchange if Zorro stops or crashes.
 - **Dead-man's switch (`SET_DEADMAN`) needs $1,000,000 of lifetime volume:** Hyperliquid refuses a scheduled cancel from any account that has traded less, so on most accounts, testnet included, the command returns -1 and logs the exchange's reason. It has only been tested up to that refusal. When it fires it cancels open orders, including the plugin's exchange-side stops, but leaves positions open; Hyperliquid allows 10 firings a day. Whether it also stops a running TWAP is not yet known.

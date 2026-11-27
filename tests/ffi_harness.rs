@@ -80,11 +80,15 @@ fn take_last_error() -> Option<String> {
 
 /// Locates the cdylib built alongside this test binary: test binaries land
 /// in `target/<profile>/deps/`, and the cdylib sits one directory up.
+/// The DLL sits in `target/<profile>/`; the test runs from `deps/` below
+/// it, or deeper under `build/` once the crate has a build script.
 fn dylib_path() -> std::path::PathBuf {
-    let mut exe = std::env::current_exe().expect("current_exe");
-    exe.pop(); // deps/
-    exe.pop(); // <profile>/
-    exe.join("liquidzorro.dll")
+    let exe = std::env::current_exe().expect("current_exe");
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join("liquidzorro.dll"))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("no liquidzorro.dll above {}", exe.display()))
 }
 
 fn cstring_buf(min_len: usize) -> Vec<c_char> {

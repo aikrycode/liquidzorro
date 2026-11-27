@@ -1,0 +1,365 @@
+//! Offline tests of the plugin against the pretend exchange in `mock`:
+//! the same paths the live tests take, without a network or an account.
+//! Every figure is made up.
+
+use super::mock::{self, PERP, SPOT, START_USDC, WHOLE_PERP};
+use super::*;
+
+/// Lots of ETH worth about `usd` at the mock's price.
+fn eth_lots(usd: f64) -> i32 {
+    (usd / 2000.0 * AMOUNT_SCALE).round() as i32
+}
+
+fn now_ole() -> f64 {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64;
+    ms / 86_400_000.0 + 25569.0
+}
+
+#[test]
+fn logs_in_and_reads_the_market() {
+    let _s = mock::session();
+    assert_eq!(asset_price(PERP), Some(2000.0));
+    assert_eq!(quote(PERP), Some((2000.0, 0.0)));
+    assert_eq!(asset_price("NOPE"), None);
+    assert_eq!(lot_size(PERP), Ok(1.0 / AMOUNT_SCALE));
+    assert_eq!(lot_size(WHOLE_PERP), Ok(1.0));
+    assert_eq!(lot_size(SPOT), Ok(1.0));
+    assert!(pip(PERP).unwrap() > 0.0);
+    assert!(lot_size("NOPE").is_err());
+    assert!(check_lot_amount(PERP, 1.0 / AMOUNT_SCALE).is_ok());
+    assert!(check_lot_amount(WHOLE_PERP, 1.0 / AMOUNT_SCALE).is_err());
+}
+
+#[test]
+fn a_cached_price_is_reused_for_a_moment() {
+    let _s = mock::session();
+    asset_price(PERP);
+    asset_price(SPOT);
+    asset_price(WHOLE_PERP);
+    assert_eq!(mock::with(|ex| ex.count("allMids")), 1, "one request serves every asset");
+    mock::set_mid(PERP, 2100.0);
+    assert_eq!(asset_price(PERP), Some(2100.0));
+}
+
+#[test]
+fn reads_the_account() {
+    let _s = mock::session();
+    let (balance, trade_val, margin) = account_balance().expect("account");
+    assert!(balance >= START_USDC, "classic: spot and perp added: {balance}");
+    assert_eq!((trade_val, margin), (0.0, 0.0));
+    assert_eq!(net_position(PERP), Some(0.0));
+    assert_eq!(net_position(SPOT), Some(0.0));
+    assert_eq!(net_position("NOPE"), None);
+}
+
+#[test]
+fn a_perp_long_opens_reports_and_closes() {
+    let _s = mock::session();
+    let (id, price, fill) = place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("long");
+    assert_eq!(price, 2000.0);
+    assert_eq!(fill, eth_lots(15.0));
+    assert!(net_position(PERP).unwrap() > 0.0);
+
+    let (open, close, cost, profit, lots) = trade_status(id).expect("status");
+    assert_eq!((open, close, lots), (2000.0, 2000.0, fill));
+    assert!(cost < 0.0, "the fee is a cost: {cost}");
+    assert_eq!(profit, 0.0);
+
+    mock::set_mid(PERP, 2010.0);
+    let (_, close, _, profit, _) = trade_status(id).expect("status");
+    assert_eq!(close, 2010.0);
+    assert!(profit > 0.0, "a long gains when the price rises: {profit}");
+    let (_, trade_val, margin) = account_balance().unwrap();
+    assert!(trade_val > 0.0 && margin > 0.0, "{trade_val} {margin}");
+    assert!(trade_funding(PERP, 0.0075) != 0.0);
+
+    let half = close_trade(id, fill / 2, 0.0).expect("half");
+    assert!(half.remaining > 0.0);
+    // The half rounds down to the size step; Zorro then asks for what is left.
+    assert_eq!(half.fill.abs() + to_lots(half.remaining, 1.0 / AMOUNT_SCALE), fill);
+    let rest = close_trade(id, to_lots(half.remaining, 1.0 / AMOUNT_SCALE), 0.0).expect("rest");
+    assert_eq!(rest.remaining, 0.0);
+    assert!(rest.profit > 0.0);
+    assert_eq!(net_position(PERP), Some(0.0));
+    assert_eq!(trade_status(id).unwrap().4, -1, "a closed trade reports -1");
+}
+
+#[test]
+fn a_perp_short_is_negative() {
+    let _s = mock::session();
+    let (id, _, fill) = place_order(PERP, -eth_lots(15.0), 0.0, false, 0.0).expect("short");
+    assert!(fill != 0);
+    assert!(net_position(PERP).unwrap() < 0.0);
+    mock::set_mid(PERP, 1990.0);
+    assert!(trade_status(id).unwrap().3 > 0.0, "a short gains when the price falls");
+    // Zorro closes a short with a negative amount.
+    assert!(close_trade(id, fill.abs(), 0.0).is_err(), "a reduce-only buy-side mistake is refused");
+    let out = close_trade(id, -fill.abs(), 0.0).expect("close");
+    assert_eq!(out.remaining, 0.0);
+    assert_eq!(net_position(PERP), Some(0.0));
+}
+
+#[test]
+fn an_order_under_the_minimum_or_of_nothing_is_refused() {
+    let _s = mock::session();
+    assert!(place_order(PERP, 0, 0.0, false, 0.0).is_err());
+    assert!(place_order(PERP, eth_lots(2.0), 0.0, false, 0.0).is_err());
+    assert!(place_order("NOPE", 100, 0.0, false, 0.0).is_err());
+    assert!(close_trade(424_242, 1, 0.0).is_err());
+    assert!(cancel_order(424_242).is_err());
+    assert_eq!(trade_status(424_242), None);
+}
+
+#[test]
+fn a_stop_rests_on_the_exchange_and_goes_with_the_trade() {
+    let _s = mock::session();
+    let (id, _, fill) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    let stop = state::get_trade(id).unwrap().stop_oid.expect("a stop");
+    assert!(mock::with(|ex| ex.open_orders()).contains(&stop));
+    let trigger = mock::with(|ex| ex.orders[&stop].px);
+    assert!((trigger - 1800.0).abs() < 1.0, "the stop sits its distance below: {trigger}");
+    close_trade(id, fill, 0.0).expect("close");
+    assert!(state::get_trade(id).unwrap().stop_oid.is_none());
+    assert!(!mock::with(|ex| ex.open_orders()).contains(&stop));
+}
+
+#[test]
+fn a_stop_too_far_away_is_refused() {
+    let _s = mock::session();
+    assert!(place_order(PERP, eth_lots(15.0), 0.0, false, 5000.0).is_err() || mock::logged("stop"));
+}
+
+#[test]
+fn a_limit_order_rests_moves_and_cancels() {
+    let _s = mock::session();
+    state::set_order_type(ORDER_TYPE_GTC);
+    let (id, _, fill) = place_order(PERP, eth_lots(15.0), 1900.0, false, 0.0).expect("rest");
+    state::set_order_type(1);
+    assert_eq!(fill, 0, "a buy under the market rests");
+    assert_eq!(trade_status(id).unwrap().4, 0, "resting: nothing filled");
+
+    assert_eq!(modify_order(id, 1950.0, 0), Ok(0));
+    let moved = state::get_trade(id).unwrap();
+    assert_eq!(moved.entry_price, 1950.0);
+    assert!(modify_order(id, 2100.0, 0).is_err(), "a move through the book is refused");
+
+    cancel_order(id).expect("cancel");
+    assert_eq!(trade_status(id).unwrap().4, NAY - 1, "a cancelled order is reported cancelled");
+}
+
+#[test]
+fn a_resting_order_that_fills_becomes_the_trade() {
+    let _s = mock::session();
+    state::set_order_type(ORDER_TYPE_GTC);
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 1900.0, false, 0.0).expect("rest");
+    state::set_order_type(1);
+    let oid = state::get_trade(id).unwrap().oid;
+    mock::with(|ex| {
+        let o = ex.orders.get_mut(&oid).unwrap();
+        o.status = "filled".into();
+        o.sz = 0.0;
+        ex.fills.push(serde_json::json!({"closedPnl": "0", "coin": PERP, "crossed": false, "dir": "Open Long",
+            "hash": "0x0", "oid": oid, "px": "1900", "side": "B", "startPosition": "0", "sz": "0.0075",
+            "time": 1, "fee": "0.001", "tid": 99, "feeToken": "USDC"}));
+        ex.positions.insert(PERP.into(), (0.0075, 1900.0));
+    });
+    let (_, _, cost, _, lots) = trade_status(id).unwrap();
+    assert_eq!(lots, eth_lots(15.0));
+    assert!(cost < 0.0);
+}
+
+#[test]
+fn a_post_only_order_that_would_cross_is_refused() {
+    let _s = mock::session();
+    state::set_order_type(ORDER_TYPE_POST_ONLY);
+    let crossing = place_order(PERP, eth_lots(15.0), 2100.0, false, 0.0);
+    let resting = place_order(PERP, eth_lots(15.0), 1900.0, false, 0.0);
+    state::set_order_type(1);
+    assert!(crossing.is_err(), "{crossing:?}");
+    assert_eq!(resting.expect("rests").2, 0);
+}
+
+#[test]
+fn a_spot_round_trip_retires_the_unsellable_sliver() {
+    let _s = mock::session();
+    let (id, _, fill) = place_order(SPOT, 4, 0.0, false, 0.0).expect("buy");
+    assert!(fill > 0);
+    let held = net_position(SPOT).unwrap();
+    assert!(held > 0.0 && held < 4.0, "the fee is paid in the coin: {held}");
+    let (_, _, cost, _, _) = trade_status(id).unwrap();
+    assert!(cost < 0.0);
+    let out = close_trade(id, fill, 0.0).expect("sell");
+    assert_eq!(out.remaining, 0.0, "the sliver is retired with the trade");
+    assert!(mock::logged("cannot be sold"));
+}
+
+#[test]
+fn leverage_is_set_checked_and_reported_as_margin() {
+    let _s = mock::session();
+    assert_eq!(set_leverage(PERP, 1), Ok(true));
+    assert_eq!(mock::with(|ex| ex.leverage[PERP]), 1);
+    assert_eq!(set_leverage(PERP, 1), Ok(false), "unchanged: nothing sent");
+    assert_eq!(mock::with(|ex| ex.count("exchange:updateLeverage")), 1);
+    assert!(set_leverage(PERP, 0).is_err());
+    assert!(set_leverage(PERP, 99).is_err(), "over the asset's maximum");
+    assert!(set_leverage(SPOT, 1).is_ok());
+    assert!(set_leverage(SPOT, 2).is_err(), "spot has no leverage");
+    let one = margin_cost_per_lot(PERP, 2000.0);
+    set_leverage(PERP, 5).unwrap();
+    let five = margin_cost_per_lot(PERP, 2000.0);
+    assert!((one / five - 5.0).abs() < 1e-9, "{one} {five}");
+    assert_eq!(margin_cost_per_lot(SPOT, 4.5), 4.5);
+
+    state::request_leverage(2);
+    assert_eq!(apply_leverage_request(PERP), Ok(Some(2)));
+    assert_eq!(apply_leverage_request(PERP), Ok(None), "used up");
+}
+
+#[test]
+fn rollover_is_funding_for_perps_only() {
+    let _s = mock::session();
+    let (long, short) = rollover_per_lot(PERP);
+    assert!(long < 0.0 && short > 0.0, "positive funding: longs pay: {long} {short}");
+    assert_eq!(rollover_per_lot(SPOT), (0.0, 0.0));
+}
+
+#[test]
+fn history_has_a_bar_per_minute() {
+    let _s = mock::session();
+    let end = now_ole() - 1.0 / 1440.0;
+    let start = end - 30.0 / 1440.0;
+    let bars = history(PERP, start, end, 1, 20).expect("bars");
+    assert_eq!(bars.len(), 20);
+    assert!(bars.windows(2).all(|w| w[0].time > w[1].time), "newest first");
+    assert!(bars.iter().all(|b| b.f_close == 2000.0));
+    let hourly = history(PERP, end - 0.5, end, 60, 5).expect("hourly bars");
+    assert!(!hourly.is_empty());
+    assert!(history("NOPE", start, end, 1, 5).is_none_or(|b| b.is_empty()));
+}
+
+#[test]
+fn exports_every_asset() {
+    let _s = mock::session();
+    let path = std::env::temp_dir().join(format!("lz-export-{}.csv", std::process::id()));
+    let n = export_assets(path.to_str().unwrap()).expect("export");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(n, 3);
+    assert!(text.contains("ETH-PERP,") && text.contains("kPEPE-PERP,") && text.contains("PURR/USDC,"), "{text}");
+}
+
+#[test]
+fn cancelling_everything_keeps_the_stops_of_open_trades() {
+    let _s = mock::session();
+    let (long, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    let stop = state::get_trade(long).unwrap().stop_oid.unwrap();
+    state::set_order_type(ORDER_TYPE_GTC);
+    let (resting, _, _) = place_order(PERP, eth_lots(15.0), 1900.0, false, 0.0).expect("rest");
+    state::set_order_type(1);
+    assert_eq!(cancel_all(), Ok(1));
+    assert_eq!(mock::with(|ex| ex.open_orders()), vec![stop]);
+    assert_eq!(trade_status(resting).unwrap().4, NAY - 1);
+}
+
+#[test]
+fn a_restart_reads_the_trades_back() {
+    let _s = mock::session();
+    let (id, _, fill) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    mock::restart();
+    assert!(mock::logged("read back from the trade journal"));
+    let back = state::get_trade(id).expect("the restart lost the trade");
+    assert!(back.stop_oid.is_some());
+    assert_eq!(trade_status(id).unwrap().4, fill);
+    assert!(state::register_trade(PERP, 1, true, 1.0, 1.0) > id, "ids go on from the last");
+    close_trade(id, fill, 0.0).expect("close after the restart");
+}
+
+#[test]
+fn a_stop_that_fired_while_away_closes_its_trade() {
+    let _s = mock::session();
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    let stop = state::get_trade(id).unwrap().stop_oid.unwrap();
+    mock::trigger(stop);
+    mock::restart();
+    assert!(state::get_trade(id).unwrap().closed);
+    assert!(mock::logged("closed by its stop"));
+    assert_eq!(trade_status(id).unwrap().4, -1);
+}
+
+#[test]
+fn a_trade_closed_by_hand_while_away_is_retired() {
+    let _s = mock::session();
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long");
+    let stop = state::get_trade(id).unwrap().stop_oid.unwrap();
+    mock::with(|ex| {
+        ex.positions.insert(PERP.into(), (0.0, 0.0));
+        ex.orders.get_mut(&stop).unwrap().status = "canceled".into();
+    });
+    mock::restart();
+    let back = state::get_trade(id).unwrap();
+    assert!(back.closed);
+    assert!(back.stop_oid.is_none());
+    assert!(mock::logged("is no longer on the exchange"));
+}
+
+#[test]
+fn a_long_and_a_short_of_one_coin_are_not_retired_for_netting_flat() {
+    let _s = mock::session();
+    let (long, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("long");
+    let (short, _, _) = place_order(PERP, -eth_lots(15.0), 0.0, false, 0.0).expect("short");
+    assert_eq!(net_position(PERP), Some(0.0));
+    mock::restart();
+    assert!(!state::get_trade(long).unwrap().closed);
+    assert!(!state::get_trade(short).unwrap().closed);
+}
+
+#[test]
+fn a_journal_that_cannot_be_read_is_reported() {
+    let _s = mock::session();
+    let path = crate::journal::path(mock::address(), false);
+    std::fs::write(&path, "not json").unwrap();
+    mock::restart();
+    assert!(mock::logged("trades opened before this start are not tracked"));
+}
+
+#[test]
+fn a_late_fee_is_booked_when_it_turns_up() {
+    let _s = mock::session();
+    mock::with(|ex| ex.hide_fills = true);
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("long");
+    assert!(!state::get_trade(id).unwrap().entry_fee_final);
+    mock::with(|ex| ex.hide_fills = false);
+    trade_status(id).unwrap();
+    let t = state::get_trade(id).unwrap();
+    assert!(t.entry_fee_final && t.entry_fee > 0.0);
+}
+
+#[test]
+fn a_twap_entry_runs_and_stops() {
+    let _s = mock::session();
+    assert_eq!(set_twap_minutes(5), Some(5));
+    assert_eq!(set_twap_minutes(2), None, "under the exchange's 5 minutes");
+    state::set_order_type(ORDER_TYPE_GTC);
+    let placed = place_order(PERP, eth_lots(150.0), 0.0, false, 0.0);
+    let refused = place_order(PERP, eth_lots(50.0), 0.0, false, 0.0);
+    set_twap_minutes(0);
+    state::set_order_type(1);
+    let (id, _, fill) = placed.expect("twap");
+    assert_eq!(fill, 0);
+    assert!(refused.is_err(), "under $100");
+    assert!(state::get_trade(id).unwrap().twap_id.is_some());
+    assert_eq!(trade_status(id).unwrap().4, 0, "nothing sliced yet");
+    assert_eq!(running_twaps().len(), 1);
+    cancel_order(id).expect("stop the twap");
+    assert!(running_twaps().is_empty());
+}
+
+#[test]
+fn the_dead_man_switch_says_why_it_is_refused() {
+    let _s = mock::session();
+    let refused = set_deadman(60);
+    assert!(refused.unwrap_err().contains("1000000"));
+    assert_eq!(deadman_seconds(), 0);
+    assert!(set_deadman(5).is_err(), "under 30 s");
+}
+

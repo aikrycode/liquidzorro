@@ -114,6 +114,10 @@ class Stages(unittest.TestCase):
         self.assertEqual(z.parse_stage("unit"), ("unit", "cargo test", None))
         self.assertEqual(z.parse_stage("live:exports_the_asset_list"), ("live", "exports_the_asset_list", None))
 
+    def test_restart_is_two_zorro_runs(self):
+        run = ("zorro", "HyperliquidRestartTest", None)
+        self.assertEqual(z.parse_stages(["unit", "restart"]), [("unit", "cargo test", None), run, run])
+
 
 if __name__ == "__main__":
     unittest.main()

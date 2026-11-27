@@ -67,7 +67,13 @@ pub unsafe extern "C" fn BrokerOpen(
         let progress_cb = (!fp_progress.is_null())
             .then(|| std::mem::transmute::<*const c_void, state::ProgressFn>(fp_progress));
         state::set_callbacks(error_cb, progress_cb);
-        state::log_message("Hyperliquid plugin loaded (liquidzorro)");
+        state::log_message(concat!(
+            "Hyperliquid plugin loaded (liquidzorro ",
+            env!("CARGO_PKG_VERSION"),
+            ", build ",
+            env!("LIQUIDZORRO_BUILD"),
+            ")"
+        ));
         PLUGIN_VERSION
     })
 }
@@ -473,7 +479,8 @@ const GET_MAXTICKS: c_int = 43;
 const SET_ORDERTYPE: c_int = 157;
 
 /// DO_CANCEL: cancel the resting order with the Zorro trade id in
-/// `parameter`.
+/// `parameter`; 0 cancels every open order of the account, except the
+/// stops of trades still open.
 const DO_CANCEL: c_int = 301;
 
 /// DO_MODIFY (plugin-specific): move a resting order in place. `parameter`
@@ -601,6 +608,16 @@ pub unsafe extern "C" fn BrokerCommand(command: c_int, parameter: isize) -> f64 
                 }
             }
         }
+        DO_CANCEL if parameter as i32 == 0 => match bridge::cancel_all() {
+            Ok(n) => {
+                state::log_message(&format!("BrokerCommand(DO_CANCEL, 0): cancelled {n} order(s)"));
+                n as f64
+            }
+            Err(e) => {
+                state::log_message(&format!("BrokerCommand(DO_CANCEL, 0) FAILED: {e}"));
+                0.0
+            }
+        },
         DO_CANCEL => {
             let trade_id = parameter as i32;
             match bridge::cancel_order(trade_id) {
@@ -662,7 +679,10 @@ pub unsafe extern "C" fn BrokerCommand(command: c_int, parameter: isize) -> f64 
                 return 0.0;
             };
             match (bridge::net_position(symbol), bridge::lot_size(symbol)) {
-                (Some(qty), Ok(lot)) => qty / lot,
+                // Rounded off the float noise of the division: 0.0075 ETH
+                // came back as 749.99999 lots, which a strategy taking it
+                // as an int reads as 749. A real fraction of a lot stays.
+                (Some(qty), Ok(lot)) => (qty / lot * 1e6).round() / 1e6,
                 _ => {
                     state::log_message(&format!(
                         "BrokerCommand(GET_POSITION, {symbol}): unavailable (not logged in?)"
@@ -674,3 +694,7 @@ pub unsafe extern "C" fn BrokerCommand(command: c_int, parameter: isize) -> f64 
         _ => 0.0,
     })
 }
+
+#[cfg(test)]
+#[path = "ffi_tests.rs"]
+mod tests;

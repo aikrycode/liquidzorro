@@ -1,8 +1,10 @@
 //! Sync-to-async bridge: each call does a short `block_on` over a REST
 //! request against the hyperliquid_rust_sdk clients.
 //!
-//! TODO: BrokerAsset does one REST round-trip per call; move to a cached
-//! WS `AllMids` subscription once polling performance needs it.
+//! What `BrokerAsset` asks for every tick comes from memory: prices from
+//! the live feed (`crate::feed`), the asset, leverage and funding from the
+//! session's caches. Only while the feed is down do prices come over HTTP,
+//! and then one request serves every asset for `MIDS_TTL`.
 
 use std::env;
 
@@ -54,6 +56,13 @@ pub fn login(privkey: Option<&str>, base_url: BaseUrl) -> Result<alloy::primitiv
         state::Carryover::Dropped(n) => state::log_message(&format!(
             "Hyperliquid: {n} trade(s) of the last session dropped: they belong to another account or network"
         )),
+        state::Carryover::Restored(n) => {
+            state::log_message(&format!("Hyperliquid: {n} open trade(s) read back from the trade journal"));
+            reconcile_restored();
+        }
+        state::Carryover::Unreadable(e) => state::log_message(&format!(
+            "Hyperliquid: {e}; trades opened before this start are not tracked"
+        )),
     }
     // Live prices are an optimisation: without them every price comes over
     // HTTP as before, so a failed feed is logged, not a failed login.
@@ -61,6 +70,103 @@ pub fn login(privkey: Option<&str>, base_url: BaseUrl) -> Result<alloy::primitiv
         state::log_message(&format!("Hyperliquid: {e}; prices will be polled instead"));
     }
     Ok(address)
+}
+
+/// Checks the trades read back from the journal against the exchange,
+/// since it went on trading while Zorro was not running: a stop may have
+/// closed a trade, or someone may have closed it by hand. Such a trade is
+/// retired, so Zorro's next poll books it as closed instead of managing a
+/// position that is gone. A trade it cannot settle is left as it was.
+fn reconcile_restored() {
+    let Some(plugin) = state::get() else { return };
+    let open: Vec<(i32, state::TradeInfo)> = state::trade_ids()
+        .into_iter()
+        .filter_map(|id| state::get_trade(id).map(|t| (id, t)))
+        .filter(|(_, t)| !t.closed && t.twap_id.is_none())
+        .collect();
+
+    for (id, t) in &open {
+        let Some(stop) = t.stop_oid else { continue };
+        let Ok(status) = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, stop)) else {
+            continue;
+        };
+        match stop_outcome(status.order.as_ref().map(|o| o.status.as_str())) {
+            StopOutcome::Resting | StopOutcome::Unknown => {}
+            StopOutcome::Fired => {
+                state::mark_closed(*id);
+                state::log_message(&format!("Hyperliquid: trade {id} ({}) was closed by its stop while Zorro was away", t.coin));
+            }
+            StopOutcome::Gone => {
+                state::forget_stop(*id);
+                state::log_message(&format!("Hyperliquid: the stop of trade {id} ({}) is no longer on the exchange", t.coin));
+            }
+        }
+    }
+
+    // A filled perp trade whose position is now flat was closed on the
+    // exchange. Only when every open trade of that coin points the same
+    // way: a long and a short of one coin net to flat while both are open.
+    let mut coins: Vec<&str> = open.iter().map(|(_, t)| t.coin.as_str()).collect();
+    coins.sort_unstable();
+    coins.dedup();
+    for coin in coins {
+        let trades: Vec<i32> = open
+            .iter()
+            .filter(|(id, t)| t.coin == coin && !t.pending && state::get_trade(*id).is_some_and(|n| !n.closed))
+            .map(|(id, _)| *id)
+            .collect();
+        let one_way = open.iter().filter(|(_, t)| t.coin == coin).map(|(_, t)| t.is_buy).collect::<Vec<_>>();
+        let is_perp = state::cached_asset(coin).map_or_else(
+            || runtime::get().block_on(resolve_asset(&plugin.info_client, coin)).is_ok_and(|a| a.is_perp()),
+            |a| a.is_perp(),
+        );
+        if trades.is_empty() || !is_perp || one_way.windows(2).any(|w| w[0] != w[1]) {
+            continue;
+        }
+        if net_position(coin) == Some(0.0) {
+            for id in trades {
+                state::mark_closed(id);
+                state::log_message(&format!("Hyperliquid: trade {id} ({coin}) was closed on the exchange while Zorro was away"));
+            }
+        }
+    }
+}
+
+/// What became of a restored trade's stop, from its order status.
+#[derive(Debug, PartialEq)]
+enum StopOutcome {
+    /// Still waiting on the exchange.
+    Resting,
+    /// It triggered: the position it guarded was closed.
+    Fired,
+    /// Cancelled or refused without firing.
+    Gone,
+    /// The exchange did not say; ask again another time.
+    Unknown,
+}
+
+fn stop_outcome(status: Option<&str>) -> StopOutcome {
+    match status {
+        Some("open") => StopOutcome::Resting,
+        Some("triggered" | "filled") => StopOutcome::Fired,
+        Some(_) => StopOutcome::Gone,
+        None => StopOutcome::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::{stop_outcome, StopOutcome};
+
+    #[test]
+    fn a_stop_that_fired_closes_its_trade() {
+        assert_eq!(stop_outcome(Some("open")), StopOutcome::Resting);
+        assert_eq!(stop_outcome(Some("triggered")), StopOutcome::Fired);
+        assert_eq!(stop_outcome(Some("filled")), StopOutcome::Fired);
+        assert_eq!(stop_outcome(Some("canceled")), StopOutcome::Gone);
+        assert_eq!(stop_outcome(Some("reduceOnlyCanceled")), StopOutcome::Gone);
+        assert_eq!(stop_outcome(None), StopOutcome::Unknown);
+    }
 }
 
 /// The key to log in with: the Password field's, or else, on testnet only,
@@ -626,6 +732,36 @@ pub fn cancel_order(zorro_id: i32) -> Result<(), String> {
 
     cancel_stop(&info.coin, zorro_id);
     cancel_oid(&info.coin, info.oid)
+}
+
+/// Cancels every order the account has open on the exchange, the plugin's
+/// or not, and returns how many. The stops of trades still open are kept:
+/// they are what protects those positions while Zorro is not watching.
+/// A resting entry cancelled here is reported cancelled at its next poll.
+pub fn cancel_all() -> Result<usize, String> {
+    let plugin = state::get().ok_or("not logged in")?;
+    let open = runtime::get()
+        .block_on(plugin.info_client.open_orders(plugin.address))
+        .map_err(|e| format!("open orders: {e}"))?;
+    let guarding: Vec<u64> = state::trade_ids()
+        .into_iter()
+        .filter_map(state::get_trade)
+        .filter(|t| !t.closed)
+        .filter_map(|t| t.stop_oid)
+        .collect();
+    let mut cancelled = 0;
+    let mut failed = Vec::new();
+    for order in open.iter().filter(|o| !guarding.contains(&o.oid)) {
+        match cancel_oid(&order.coin, order.oid) {
+            Ok(()) => cancelled += 1,
+            Err(e) => failed.push(format!("{} {}: {e}", order.coin, order.oid)),
+        }
+    }
+    if failed.is_empty() {
+        Ok(cancelled)
+    } else {
+        Err(format!("{cancelled} cancelled, {} not: {}", failed.len(), failed.join("; ")))
+    }
 }
 
 /// Cancels one order by its exchange id.
@@ -1723,11 +1859,24 @@ pub fn asset_price(symbol: &str) -> Option<f64> {
         return Some(mid);
     }
     let plugin = state::get()?;
-    let mids = runtime::get()
-        .block_on(plugin.info_client.all_mids())
-        .ok()?;
-    mids.get(symbol)?.parse().ok()
+    let mut held = MIDS.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = held
+        .as_ref()
+        .is_some_and(|(at, mainnet, _)| at.elapsed() < MIDS_TTL && *mainnet == plugin.mainnet);
+    if !fresh {
+        let mids = runtime::get().block_on(plugin.info_client.all_mids()).ok()?;
+        *held = Some((std::time::Instant::now(), plugin.mainnet, mids));
+    }
+    held.as_ref()?.2.get(symbol)?.parse().ok()
 }
+
+/// How long one `all_mids` answer serves while the live feed is down.
+/// Zorro asks for every asset each tick; a second old is still that tick.
+const MIDS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The last `all_mids` answer, when it was taken, and on which network.
+static MIDS: std::sync::Mutex<Option<(std::time::Instant, bool, std::collections::HashMap<String, String>)>> =
+    std::sync::Mutex::new(None);
 
 /// Historical candles for `symbol`, newest first (BrokerHistory2 contract).
 ///
@@ -2225,3 +2374,14 @@ use twap::{cancel_by_id as cancel_twap_by_id, running_twaps};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod mock;
+#[cfg(test)]
+mod mock_tests;
+
+/// Forgets the cached `all_mids` answer, so a test's new price is read.
+#[cfg(test)]
+pub(crate) fn forget_mids() {
+    *MIDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}

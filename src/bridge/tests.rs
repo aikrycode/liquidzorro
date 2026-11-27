@@ -156,6 +156,63 @@ fn logout_then_login_reconnects() {
     println!("logout/re-login OK, address={second}, trade {id} carried over");
 }
 
+/// A restart of Zorro: the new process finds an open trade and its stop in
+/// the journal, and can go on to close it by the same id. One perp round
+/// trip at the minimum size.
+#[test]
+#[ignore]
+fn a_restart_finds_its_trades_again() {
+    login(None, BaseUrl::Testnet).expect("login should succeed");
+    let price = asset_price(TEST_PERP).expect("perp price");
+    let amount = (minimum_qty(price) * AMOUNT_SCALE).round() as i32;
+    set_leverage(TEST_PERP, 1).expect("1x");
+    let (id, _, fill) = place_order(TEST_PERP, amount, 0.0, false, price * 0.10).expect("long should fill");
+    assert!(fill != 0, "entry did not fill");
+    let stop = state::get_trade(id).expect("trade").stop_oid.expect("a stop");
+
+    state::forget_process();
+    login(None, BaseUrl::Testnet).expect("login after the restart");
+    let back = state::get_trade(id).expect("the restart lost the trade");
+    assert_eq!(back.stop_oid, Some(stop), "the restart lost the stop");
+    let (_, _, _, _, lots) = trade_status(id).expect("status after the restart");
+    assert_eq!(lots, fill, "the restarted trade reports another size");
+
+    let outcome = close_trade(id, fill, 0.0).expect("close after the restart");
+    assert!(outcome.remaining <= 0.0, "{} left open", outcome.remaining);
+    assert_eq!(net_position(TEST_PERP), Some(0.0), "the position is still open");
+    let id2 = state::register_trade("ETH", 1, true, 3000.0, 0.01);
+    assert!(id2 > id, "a new id {id2} repeats one handed out before the restart");
+}
+
+/// A trade closed while Zorro was not running -- by its stop, or by hand --
+/// is retired at the next start, so Zorro books it as closed rather than
+/// managing a position that is gone. One perp round trip.
+#[test]
+#[ignore]
+fn a_trade_closed_while_away_is_retired_at_the_next_start() {
+    login(None, BaseUrl::Testnet).expect("login should succeed");
+    let plugin = state::get().unwrap();
+    let journal = crate::journal::path(plugin.address, false);
+    let price = asset_price(TEST_PERP).expect("perp price");
+    let amount = (minimum_qty(price) * AMOUNT_SCALE).round() as i32;
+    set_leverage(TEST_PERP, 1).expect("1x");
+    let (id, _, fill) = place_order(TEST_PERP, amount, 0.0, false, price * 0.10).expect("long should fill");
+    assert!(fill != 0, "entry did not fill");
+    // The book as a crash would leave it, with the trade still open.
+    let before = std::fs::read_to_string(&journal).expect("journal");
+
+    close_trade(id, fill, 0.0).expect("close");
+    std::fs::write(&journal, before).expect("put the old book back");
+
+    state::forget_process();
+    login(None, BaseUrl::Testnet).expect("login after the restart");
+    let back = state::get_trade(id).expect("trade");
+    assert!(back.closed, "a trade closed while away is still open");
+    assert_eq!(back.stop_oid, None, "it still holds a stop that is gone");
+    let (_, _, _, _, lots) = trade_status(id).expect("status");
+    assert_eq!(lots, -1, "Zorro is not told the trade closed");
+}
+
 /// EXPORT_ASSETS writes every perp and spot pair, with the same lot and
 /// PIP the plugin trades with. No orders.
 #[test]
@@ -994,6 +1051,43 @@ fn cancels_leftover_orders() {
         .block_on(plugin.info_client.open_orders(plugin.address))
         .expect("open orders");
     assert!(left.is_empty(), "still resting: {left:?}");
+}
+
+/// DO_CANCEL(0) clears the resting orders but keeps the stop of a trade
+/// still open, which is what protects that position. One perp round trip
+/// and one resting perp buy far under the market.
+#[test]
+#[ignore]
+fn cancelling_everything_keeps_the_stops_of_open_trades() {
+    login(None, BaseUrl::Testnet).expect("login should succeed");
+    let plugin = state::get().unwrap();
+    let price = asset_price(TEST_PERP).expect("perp price");
+    set_leverage(TEST_PERP, 1).expect("1x");
+    let amount = (minimum_qty(price) * AMOUNT_SCALE).round() as i32;
+    let (long, _, fill) = place_order(TEST_PERP, amount, 0.0, false, price * 0.10).expect("long should fill");
+    assert!(fill != 0, "entry did not fill");
+    let stop = state::get_trade(long).expect("trade").stop_oid.expect("a stop");
+
+    state::set_order_type(ORDER_TYPE_GTC);
+    let low = price * 0.6;
+    let rest_amount = (minimum_qty(low) * AMOUNT_SCALE).round() as i32;
+    let rested = place_order(TEST_PERP, rest_amount, low, false, 0.0);
+    state::set_order_type(1);
+    let (resting, _, rest_fill) = rested.expect("the buy should rest");
+    assert_eq!(rest_fill, 0, "a buy 40% under the market must rest");
+    let resting_oid = state::get_trade(resting).expect("trade").oid;
+
+    let cancelled = cancel_all();
+    let open = runtime::get()
+        .block_on(plugin.info_client.open_orders(plugin.address))
+        .expect("open orders");
+    close_trade(long, fill, 0.0).expect("close");
+    let n = cancelled.expect("cancel all");
+    assert!(n >= 1, "nothing was cancelled");
+    assert!(!open.iter().any(|o| o.oid == resting_oid), "the resting buy survived: {open:?}");
+    assert!(open.iter().any(|o| o.oid == stop), "the open trade lost its stop: {open:?}");
+    let (_, _, _, _, state) = trade_status(resting).expect("status");
+    assert_eq!(state, NAY - 1, "the cancelled entry is not reported cancelled");
 }
 
 /// The dead-man's switch either arms and clears, or -- on an account under

@@ -10,6 +10,8 @@ Stages, run in the order given:
   live:<name>      one #[ignore]d live test against testnet (may trade)
   probe            HyperliquidProbe.c in Zorro: logs in, prices, no orders
   spot, perp       the Lite-C stress tests in Zorro (they trade on testnet)
+  restart          HyperliquidRestartTest.c twice, in two Zorro processes:
+                   a trade opened by the first is closed by the second
   <Script>         any other script in Zorro's Strategy folder
 
 A Zorro stage may carry the pass count it must reach, as `perp:58`.
@@ -54,7 +56,8 @@ ALIASES = {
 # Minutes a Zorro run may take before it is stopped.
 # Measured: spot ~20, perp ~45; a stress test waits for bars, so it cannot
 # be hurried. Each limit leaves 15 minutes beyond a slow run.
-TIMEOUTS = {"HyperliquidProbe": 5, "HyperliquidStressTest": 55, "HyperliquidPerpStressTest": 75}
+RESTART = "HyperliquidRestartTest"
+TIMEOUTS = {"HyperliquidProbe": 5, RESTART: 10, "HyperliquidStressTest": 55, "HyperliquidPerpStressTest": 75}
 DEFAULT_TIMEOUT = 75
 # Live tests that clear what a cut-short run leaves on the exchange.
 CLEANUP = ["cancels_leftover_orders", "stops_leftover_twaps", "flattens_leftover_balance"]
@@ -191,6 +194,17 @@ def read_env(env_file: Path) -> dict:
             if value:
                 values[key.strip()] = value
     return values
+
+
+def parse_stages(args: list) -> list:
+    """Every stage to run; `restart` is two Zorro runs of one script."""
+    out = []
+    for arg in args:
+        if arg == "restart":
+            out += [("zorro", RESTART, None)] * 2
+        else:
+            out.append(parse_stage(arg))
+    return out
 
 
 def parse_stage(arg: str) -> tuple[str, str, int | None]:
@@ -372,8 +386,8 @@ def deploy(zorro: Path) -> None:
         (REPO / "target/i686-pc-windows-msvc/release/liquidzorro.dll", zorro / "Plugin/Hyperliquid.dll"),
         (REPO / "target/release/liquidzorro.dll", zorro / "Plugin64/Hyperliquid.dll"),
         (REPO / "examples/AssetsHyperliquid.csv", zorro / "History/AssetsHyperliquid.csv"),
-        (HERE / "HyperliquidProbe.c", zorro / "Strategy/HyperliquidProbe.c"),
     ]
+    copies += [(c, zorro / "Strategy" / c.name) for c in HERE.glob("Hyperliquid*.c")]
     copies += [(c, zorro / "Strategy" / c.name) for c in (REPO / "examples").glob("Hyperliquid*Test.c")]
     for src, dst in copies:
         shutil.copy2(src, dst)
@@ -482,7 +496,7 @@ def main(argv=None) -> int:
     ap.add_argument("--keep-going", action="store_true", help="run the remaining stages after one fails")
     a = ap.parse_args(argv)
 
-    stages = [parse_stage(s) for s in a.stages]
+    stages = parse_stages(a.stages)
     env = read_env(REPO / ".env")
     key = env.get(KEY_ENV)
     zorro = Path(env.get("ZORRO_DIR") or os.environ.get("ZORRO_DIR") or Path.home() / "Zorro")
@@ -521,7 +535,8 @@ def main(argv=None) -> int:
             out, cut_short = run_zorro(zorro, name, key, a.timeout or TIMEOUTS.get(name, DEFAULT_TIMEOUT))
             code, reasons = verdict(out, expect)
             report(name, code, reasons, out)
-            maybe_open |= cut_short or code == EXIT_MAINNET
+            # A failed restart run can leave its trade open on purpose.
+            maybe_open |= cut_short or code == EXIT_MAINNET or (name == RESTART and code != EXIT_PASS)
         summary.append((f"{kind}:{name}" if kind != "zorro" else name, code))
         worst = max(worst, code)
         if code == EXIT_MAINNET or (code != EXIT_PASS and not a.keep_going):

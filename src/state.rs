@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::Address;
 use hyperliquid_rust_sdk::{ExchangeClient, InfoClient};
+use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetInfo;
 
@@ -18,7 +19,8 @@ pub type ErrorFn = unsafe extern "C" fn(*const c_char) -> c_int;
 pub type ProgressFn = unsafe extern "C" fn(c_int) -> c_int;
 
 /// Bookkeeping for one order, keyed by the Zorro trade id we made up.
-#[derive(Clone)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TradeInfo {
     pub coin: String,
     pub oid: u64,
@@ -141,6 +143,8 @@ pub struct PluginState {
     /// same account on the same network.
     pub mainnet: bool,
     trades: Mutex<HashMap<i32, TradeInfo>>,
+    /// Where `trades` is written after every change, for a restart.
+    journal: std::path::PathBuf,
     /// Symbol -> universe/precision, so an order doesn't pay for a `meta()`
     /// round-trip. Cleared with the session, since it is network-specific.
     assets: Mutex<HashMap<String, AssetInfo>>,
@@ -188,6 +192,10 @@ pub enum Carryover {
     /// Another account or network: they cannot be this session's trades,
     /// so this many are dropped.
     Dropped(usize),
+    /// A new process: this many open trades were read back from the journal.
+    Restored(usize),
+    /// A new process whose journal could not be read.
+    Unreadable(String),
 }
 
 /// Decides whether the trades `carried` left by the last session belong to
@@ -299,19 +307,73 @@ pub fn init(
     mainnet: bool,
 ) -> Carryover {
     let carried = CARRIED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let (trades, carryover) = carry_over(carried, address, mainnet);
+    let first_login = carried.is_none();
+    let (mut trades, mut carryover) = carry_over(carried, address, mainnet);
+    let journal = crate::journal::path(address, mainnet);
+    // Only a new process reads the journal: a re-login within one already
+    // holds the book, and a switch of account must not pick up the old one's.
+    if first_login {
+        match crate::journal::load(&journal) {
+            Ok((next_id, found)) => {
+                let top = found.keys().max().map_or(0, |m| m + 1);
+                NEXT_TRADE_ID.fetch_max(next_id.max(top), Ordering::Relaxed);
+                if !found.is_empty() {
+                    carryover = Carryover::Restored(found.len());
+                }
+                trades = found;
+            }
+            Err(e) => carryover = Carryover::Unreadable(e),
+        }
+    }
     let state: &'static PluginState = Box::leak(Box::new(PluginState {
         info_client,
         exchange_client,
         address,
         mainnet,
         trades: Mutex::new(trades),
+        journal,
         assets: Mutex::new(HashMap::new()),
         leverage: Mutex::new(HashMap::new()),
         funding: Mutex::new(None),
     }));
     *PLUGIN.write().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    persist();
     carryover
+}
+
+/// Writes the trade book to the journal. A failed write is reported, not
+/// fatal: trading goes on, only a restart would lose track of the trades.
+fn persist() {
+    let Some(plugin) = get() else { return };
+    let trades = plugin.trades.lock().unwrap_or_else(|e| e.into_inner());
+    let next_id = NEXT_TRADE_ID.load(Ordering::Relaxed);
+    if let Err(e) = crate::journal::save(&plugin.journal, next_id, &trades) {
+        drop(trades);
+        log_message(&format!("Hyperliquid: {e}"));
+    }
+}
+
+/// Every trade of this session, for checking against the exchange.
+pub fn trade_ids() -> Vec<i32> {
+    let Some(plugin) = get() else { return Vec::new() };
+    let mut ids: Vec<i32> = plugin.trades.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Retires a trade that closed on the exchange while nobody was watching,
+/// such as by its stop while Zorro was not running.
+pub fn mark_closed(zorro_id: i32) {
+    with_trade(zorro_id, |info| {
+        info.remaining_sz = 0.0;
+        info.closed = true;
+        info.stop_oid = None;
+    });
+}
+
+/// Forgets a stop the exchange no longer holds.
+pub fn forget_stop(zorro_id: i32) {
+    with_trade(zorro_id, |info| info.stop_oid = None);
 }
 
 /// Drops the current session, so the next `BrokerLogin` reconnects from
@@ -328,6 +390,14 @@ pub fn clear() {
         mainnet: old.mainnet,
         trades,
     });
+}
+
+/// Drops the session and anything set aside for a re-login, as a fresh
+/// process would start: only the journal is left to find the trades by.
+#[cfg(test)]
+pub fn forget_process() {
+    PLUGIN.write().unwrap_or_else(|e| e.into_inner()).take();
+    CARRIED.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 /// Records a newly placed order, returns the Zorro-facing trade id.
@@ -351,6 +421,7 @@ pub fn register_trade(coin: &str, oid: u64, is_buy: bool, entry_price: f64, entr
                 cached_asset(coin).map_or(DEFAULT_LOT, |a| a.lot_size()),
             ),
         );
+        persist();
     }
     id
 }
@@ -385,8 +456,9 @@ pub fn set_stop_oid(zorro_id: i32, oid: u64) {
 /// ever cancelled once.
 pub fn take_stop_oid(zorro_id: i32) -> Option<u64> {
     let plugin = get()?;
-    let mut trades = plugin.trades.lock().unwrap_or_else(|e| e.into_inner());
-    trades.get_mut(&zorro_id)?.stop_oid.take()
+    let oid = plugin.trades.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&zorro_id)?.stop_oid.take();
+    persist();
+    oid
 }
 
 /// Records what the entry fill cost, and stops the lookup being retried.
@@ -441,9 +513,15 @@ pub fn add_close_fee(zorro_id: i32, fee: f64) {
 
 fn with_trade(zorro_id: i32, f: impl FnOnce(&mut TradeInfo)) {
     let Some(plugin) = get() else { return };
-    let mut trades = plugin.trades.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(info) = trades.get_mut(&zorro_id) {
-        f(info);
+    let found = match plugin.trades.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&zorro_id) {
+        Some(info) => {
+            f(info);
+            true
+        }
+        None => false,
+    };
+    if found {
+        persist();
     }
 }
 
@@ -452,11 +530,15 @@ fn with_trade(zorro_id: i32, f: impl FnOnce(&mut TradeInfo)) {
 /// its requested amount does not retire the trade.
 pub fn reduce_trade(zorro_id: i32, qty: f64) -> f64 {
     let Some(plugin) = get() else { return 0.0 };
-    let mut trades = plugin.trades.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(info) = trades.get_mut(&zorro_id) else { return 0.0 };
-    let (remaining, flat) = apply_close(info.remaining_sz, info.entry_sz, qty);
-    info.remaining_sz = remaining;
-    info.closed = flat;
+    let remaining = {
+        let mut trades = plugin.trades.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(info) = trades.get_mut(&zorro_id) else { return 0.0 };
+        let (remaining, flat) = apply_close(info.remaining_sz, info.entry_sz, qty);
+        info.remaining_sz = remaining;
+        info.closed = flat;
+        remaining
+    };
+    persist();
     remaining
 }
 
