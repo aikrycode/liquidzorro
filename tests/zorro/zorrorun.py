@@ -349,14 +349,14 @@ def prepare_and_trade(window, user: str = "") -> list:
     when pressed."""
     broker = select(window, ID_BROKER, "Hyperliquid")
     account = select(window, ID_ACCOUNT, "Demo")
-    if user:
-        # After the selection: choosing a broker or account refills Login.
-        login = user32.GetDlgItem(window, ID_USER)
-        text = ctypes.create_string_buffer(user.encode())
-        user32.SendMessageA(login, WM_SETTEXT, 0, ctypes.addressof(text))
-        # Zorro takes the field's text when the box reports a change, as
-        # typing does; setting it from outside sends no such report.
-        user32.SendMessageA(window, WM_COMMAND, (EN_CHANGE << 16) | ID_USER, login)
+    # Always, even to blank it: Zorro keeps the last Login it saw. After
+    # the selection, since choosing a broker or account refills Login.
+    login = user32.GetDlgItem(window, ID_USER)
+    text = ctypes.create_string_buffer(user.encode())
+    user32.SendMessageA(login, WM_SETTEXT, 0, ctypes.addressof(text))
+    # Zorro takes the field's text when the box reports a change, as
+    # typing does; setting it from outside sends no such report.
+    user32.SendMessageA(window, WM_COMMAND, (EN_CHANGE << 16) | ID_USER, login)
     problems = []
     if broker != "Hyperliquid":
         problems.append(f"broker box shows {broker!r}, not 'Hyperliquid'")
