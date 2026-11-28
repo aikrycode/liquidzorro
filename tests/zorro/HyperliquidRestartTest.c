@@ -12,7 +12,7 @@
 // leaves no marker, so run 2 cannot start by mistake.
 
 #define PERP_SYMBOL   "ETH-PERP"
-#define MIN_BALANCE   750       // hard floor; abort rather than spend past this
+#define MIN_BALANCE   600       // hard floor; abort rather than spend past this
 #define TRADE_USD     15        // must clear the $10 minimum
 #define STOP_PCT      0.10      // far enough that it cannot fire during the test
 #define DUST_USD      1.0

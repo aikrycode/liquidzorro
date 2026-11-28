@@ -120,9 +120,14 @@ pub unsafe extern "C" fn BrokerLogin(
         } else {
             hyperliquid_rust_sdk::BaseUrl::Testnet // default: never land on mainnet by accident
         };
+        // Whether each field arrived, never what it holds: a support log
+        // can then tell a blank field from a wrong one.
+        let given = |f: Option<&str>| if f.is_some_and(|v| !v.trim().is_empty()) { "set" } else { "blank" };
         state::log_message(&format!(
-            "Hyperliquid: logging in ({})...",
-            if is_mainnet { "mainnet" } else { "testnet" }
+            "Hyperliquid: logging in ({})... User {}, Password {}",
+            if is_mainnet { "mainnet" } else { "testnet" },
+            given(account),
+            given(privkey)
         ));
         match bridge::login_as(privkey, account, base_url) {
             Ok(address) => {

@@ -121,6 +121,18 @@ fn reconcile_restored() {
         .filter(|(_, t)| !t.closed && t.twap_id.is_none())
         .collect();
 
+    // An entry that was resting when the book was written, and has since
+    // been cancelled or refused, is no trade: without this the journal
+    // carried such entries from run to run.
+    for (id, t) in open.iter().filter(|(_, t)| t.pending) {
+        let Ok(status) = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, t.oid)) else {
+            continue;
+        };
+        if matches!(status.order.as_ref().map(|o| o.status.as_str()), Some(s) if s != "open" && s != "filled") {
+            state::mark_closed(*id);
+        }
+    }
+
     for (id, t) in &open {
         let exits = [(t.stop_oid, "stop", true), (t.tp_oid, "take-profit", false)];
         for (oid, name, is_stop) in exits {

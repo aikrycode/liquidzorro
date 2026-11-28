@@ -29,7 +29,7 @@
 // Priced only, a second asset from the perp universe. BTC/USD ("@50")
 // went a day without a trade, so without a bar.
 #define ALT_SYMBOL      "ETH-PERP"
-#define MIN_BALANCE     750          // hard floor; abort rather than spend past this
+#define MIN_BALANCE     600          // hard floor; abort rather than spend past this
 // Per cycle, split in three. Every chunk must clear the exchange's $10
 // minimum at its slippage-adjusted price, 5% under the bid, so the
 // smallest (30%) chunk needs ~$11; 60 leaves it at ~$18.

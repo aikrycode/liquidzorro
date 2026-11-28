@@ -25,7 +25,7 @@
 // Traded only in whole coins, priced under a cent: LotAmount 1, so $15 of
 // it is a few thousand lots instead of hundreds of millions.
 #define WHOLE_SYMBOL    "kPEPE-PERP" // Hyperliquid symbol "kPEPE"
-#define MIN_BALANCE     750          // hard floor; abort rather than spend past this
+#define MIN_BALANCE     600          // hard floor; abort rather than spend past this
 #define TRADE_USD       15           // notional per position; must clear $10
 #define LIMIT_USD       15           // resting limit order notional
 #define MAX_LEVERAGE    1            // unleveraged: no liquidation risk

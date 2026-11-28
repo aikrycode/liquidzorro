@@ -113,6 +113,7 @@ class Outcome:
     refusals: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     agent: bool = False  # logged in through an API wallet
+    stored_password: bool = False  # Zorro sent a Password the field did not show
 
 
 def parse(lines) -> Outcome:
@@ -120,6 +121,8 @@ def parse(lines) -> Outcome:
     for line in lines:
         if "with its API wallet" in line:
             out.agent = True
+        if "logging in (" in line and "Password set" in line:
+            out.stored_password = True
         if m := _CHECK.match(line):
             (out.passed if m.group(1) == "PASS" else out.failed).append(m.group(2))
         elif m := _RESULT.search(line):
@@ -148,9 +151,14 @@ def combine(window: Outcome, log: Outcome | None) -> Outcome:
         out.network = log.network or window.network
     out.login_error = log.login_error or window.login_error
     out.agent = window.agent or log.agent
+    out.stored_password = window.stored_password or log.stored_password
     out.errors = log.errors + [e for e in window.errors if e not in log.errors]
     out.refusals = log.refusals + [r for r in window.refusals if r not in log.refusals]
     return out
+
+
+STORED_PASSWORD = ("Zorro sent a stored Password, though the field was blank: set Security = 1 in "
+                   "Zorro.ini so it stores none, or the run uses that key and not the one meant")
 
 
 def verdict(out: Outcome, expect: int | None) -> tuple[int, list]:
@@ -158,6 +166,8 @@ def verdict(out: Outcome, expect: int | None) -> tuple[int, list]:
     reasons = []
     if out.network == "mainnet":
         return EXIT_MAINNET, ["the plugin logged in to MAINNET"]
+    if out.stored_password:
+        return EXIT_INCOMPLETE, [STORED_PASSWORD]
     if out.network != "testnet":
         reasons.append(f"no testnet login ({out.login_error or 'no login line'})")
     if out.result is None:
@@ -248,7 +258,7 @@ user32.PostMessageA.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 
 LB_GETTEXT, LB_GETTEXTLEN, LB_GETCOUNT, WM_CLOSE = 0x0189, 0x018A, 0x018B, 0x0010
 CB_GETCOUNT, CB_GETCURSEL, CB_SETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN = 0x0146, 0x0147, 0x014E, 0x0148, 0x0149
-WM_COMMAND, CBN_SELCHANGE, BM_CLICK, WM_SETTEXT = 0x0111, 1, 0x00F5, 0x000C
+WM_COMMAND, CBN_SELCHANGE, BM_CLICK, WM_SETTEXT, WM_GETTEXT, EN_CHANGE = 0x0111, 1, 0x00F5, 0x000C, 0x000D, 0x0300
 # Control ids of Zorro 3.11's main window, read from a live window.
 ID_BROKER, ID_ACCOUNT, ID_USER, ID_PASSWORD, ID_TRADE, ID_MESSAGES = 1017, 1003, 1000, 1001, 1062, 1028
 
@@ -268,8 +278,11 @@ def _windows_of(pid: int) -> list:
 
 
 def window_text(h) -> str:
+    """A window's text, also of an edit box in another process: asked with
+    WM_GETTEXT, which Windows carries across processes. GetWindowText reads
+    only captions there, so an edit box always read empty, typed key or not."""
     buf = ctypes.create_string_buffer(512)
-    user32.GetWindowTextA(h, buf, 512)
+    user32.SendMessageA(h, WM_GETTEXT, 512, ctypes.addressof(buf))
     return buf.value.decode("cp1252", "replace")
 
 
@@ -334,11 +347,16 @@ def prepare_and_trade(window, user: str = "") -> list:
     """Broker Hyperliquid, account Demo, Login `user` (blank by default),
     blank Password, then [Trade]. Returns why it would not press it; empty
     when pressed."""
-    if user:
-        login = user32.GetDlgItem(window, ID_USER)
-        user32.SendMessageA(login, WM_SETTEXT, 0, ctypes.addressof(ctypes.create_string_buffer(user.encode())))
     broker = select(window, ID_BROKER, "Hyperliquid")
     account = select(window, ID_ACCOUNT, "Demo")
+    if user:
+        # After the selection: choosing a broker or account refills Login.
+        login = user32.GetDlgItem(window, ID_USER)
+        text = ctypes.create_string_buffer(user.encode())
+        user32.SendMessageA(login, WM_SETTEXT, 0, ctypes.addressof(text))
+        # Zorro takes the field's text when the box reports a change, as
+        # typing does; setting it from outside sends no such report.
+        user32.SendMessageA(window, WM_COMMAND, (EN_CHANGE << 16) | ID_USER, login)
     problems = []
     if broker != "Hyperliquid":
         problems.append(f"broker box shows {broker!r}, not 'Hyperliquid'")

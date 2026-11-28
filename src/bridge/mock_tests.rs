@@ -314,6 +314,20 @@ fn a_long_and_a_short_of_one_coin_are_not_retired_for_netting_flat() {
 }
 
 #[test]
+fn a_cancelled_entry_is_not_carried_into_the_next_start() {
+    let _s = mock::session();
+    state::set_order_type(ORDER_TYPE_GTC);
+    let (resting, _, _) = place_order(PERP, eth_lots(15.0), 1900.0, false, 0.0).expect("rest");
+    let (kept, _, _) = place_order(PERP, eth_lots(15.0), 1850.0, false, 0.0).expect("rest");
+    state::set_order_type(1);
+    let oid = state::get_trade(resting).unwrap().oid;
+    mock::with(|ex| ex.orders.get_mut(&oid).unwrap().status = "canceled".into());
+    mock::restart();
+    assert!(state::get_trade(resting).unwrap().closed, "the cancelled entry came back as a trade");
+    assert!(!state::get_trade(kept).unwrap().closed, "a still-resting entry was dropped");
+}
+
+#[test]
 fn a_journal_that_cannot_be_read_is_reported() {
     let _s = mock::session();
     let path = crate::journal::path(mock::address(), false);

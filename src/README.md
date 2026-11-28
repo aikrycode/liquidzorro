@@ -106,6 +106,7 @@ python tests/zorro/zorrorun.py --deploy unit probe restart spot:27 perp:58
   `:<n>` is the number of checks that must pass. The exit code is 0 only if every stage passed.
 - **Settings** come from the repo's `.env`: `HL_TESTNET_PRIVKEY`, and `ZORRO_DIR` for the Zorro folder. The key reaches Zorro only through its environment, and keys and addresses are blanked in the output.
 - **Free Zorro ignores `-trade`,** so the runner does what a person would: it opens Zorro on the script, selects Hyperliquid and Demo, checks that Login and Password are blank, and presses [Trade]. It stops Zorro at once if it sees a mainnet login.
+- **A stored Password fails the run:** Zorro sends the key it stored at an earlier login even with the field blank (`Security = 0` in `Zorro.ini`), and the plugin's login line shows it as `Password set`. The run would then not use the key meant for it, so the runner reports it incomplete; set `Security = 1`.
 - **Zorro must be closed first,** since it locks the DLL. `--close-zorro` closes it.
 - **A run cut short** is followed by the four cleanup tests above.
 
