@@ -1093,10 +1093,36 @@ const EXIT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 static EXIT_CHECKED: std::sync::Mutex<Option<std::collections::HashMap<i32, std::time::Instant>>> =
     std::sync::Mutex::new(None);
 
-/// Forgets when exits were last checked, so the next poll checks at once.
+/// The account's resting order ids and when they were read; shared by
+/// every trade's exit check.
+static RESTING: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashSet<u64>)>> =
+    std::sync::Mutex::new(None);
+
+/// Forgets when exits were last checked, and the resting orders read then,
+/// so the next poll checks at once.
 #[cfg(test)]
 pub(crate) fn forget_exit_checks() {
     *EXIT_CHECKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *RESTING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The account's resting order ids, from one `openOrders` request reused
+/// by every trade's exit check for `EXIT_CHECK_EVERY`. Without it each
+/// open trade cost a request per exit every few seconds, which many trades
+/// at once would run into the exchange's rate limit with. `None` when the
+/// request fails: then each exit is asked about on its own.
+fn resting_oids() -> Option<std::collections::HashSet<u64>> {
+    let mut guard = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, oids)) = guard.as_ref() {
+        if at.elapsed() < EXIT_CHECK_EVERY {
+            return Some(oids.clone());
+        }
+    }
+    let plugin = state::get()?;
+    let open = runtime::get().block_on(plugin.info_client.open_orders(plugin.address)).ok()?;
+    let oids: std::collections::HashSet<u64> = open.iter().map(|o| o.oid).collect();
+    *guard = Some((std::time::Instant::now(), oids.clone()));
+    Some(oids)
 }
 
 /// Whether a stop or take-profit of the open trade `zorro_id` has fired on
@@ -1115,8 +1141,14 @@ fn check_exits(zorro_id: i32, info: &state::TradeInfo) {
         last.insert(zorro_id, std::time::Instant::now());
     }
     let Some(plugin) = state::get() else { return };
+    let resting = resting_oids();
     for (oid, name) in [(info.stop_oid, "stop"), (info.tp_oid, "take-profit")] {
         let Some(oid) = oid else { continue };
+        // Still on the book: nothing to ask. Only an exit that has left it
+        // costs a request of its own, to learn whether it fired.
+        if resting.as_ref().is_some_and(|r| r.contains(&oid)) {
+            continue;
+        }
         let Ok(status) = runtime::get().block_on(plugin.info_client.query_order_by_oid(plugin.address, oid)) else {
             continue;
         };

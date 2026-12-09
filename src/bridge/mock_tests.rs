@@ -608,3 +608,28 @@ fn a_resting_entry_cancelled_unfilled_places_no_exits() {
     trade_status(id).unwrap();
     assert!(mock::with(|ex| ex.open_orders()).is_empty());
 }
+
+#[test]
+fn many_trades_cost_one_request_to_check_their_exits() {
+    let _s = mock::session();
+    let ids: Vec<i32> = (0..3)
+        .map(|_| {
+            state::set_take_profit(Some(100.0));
+            place_order(PERP, eth_lots(15.0), 0.0, false, 200.0).expect("long").0
+        })
+        .collect();
+    forget_exit_checks();
+    let (open_before, status_before) = mock::with(|ex| (ex.count("openOrders"), ex.count("orderStatus")));
+    for id in &ids {
+        trade_status(*id).unwrap();
+    }
+    let (open_after, status_after) = mock::with(|ex| (ex.count("openOrders"), ex.count("orderStatus")));
+    assert_eq!(open_after - open_before, 1, "one open-orders read for all three trades");
+    assert_eq!(status_after - status_before, 3, "only each entry's own status, no exit lookups");
+
+    // An exit that left the book is still found at the next check.
+    mock::set_mid(PERP, 2100.0);
+    mock::trigger(state::get_trade(ids[0]).unwrap().tp_oid.unwrap());
+    forget_exit_checks();
+    assert_eq!(trade_status(ids[0]).unwrap().4, -1);
+}
