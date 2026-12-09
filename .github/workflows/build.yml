@@ -80,6 +80,13 @@ jobs:
       - uses: github/codeql-action/analyze@v3
         with:
           category: /language:${{ matrix.language }}
+          output: sarif-results
+      # The findings as annotations too, which anyone can read; the
+      # Security tab needs a login. 10 per step is GitHub's limit.
+      - run: python3 .github/scripts/sarif_annotations.py sarif-results 0
+      - run: python3 .github/scripts/sarif_annotations.py sarif-results 1
+      - run: python3 .github/scripts/sarif_annotations.py sarif-results 2
+      - run: python3 .github/scripts/sarif_annotations.py sarif-results 3
 
   # Known vulnerabilities in the crates the plugin depends on, from the
   # RustSec advisory database, read from Cargo.lock.
