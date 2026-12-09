@@ -78,17 +78,23 @@ fn take_last_error() -> Option<String> {
     LAST_ERROR.lock().unwrap().take()
 }
 
-/// Locates the cdylib built alongside this test binary: test binaries land
-/// in `target/<profile>/deps/`, and the cdylib sits one directory up.
-/// The DLL sits in `target/<profile>/`; the test runs from `deps/` below
-/// it, or deeper under `build/` once the crate has a build script.
+/// Builds the cdylib and returns its path. `cargo test` builds the crate
+/// only as a test library, never the DLL, so without this the harness
+/// failed on a fresh checkout (CI) and elsewhere loaded whatever DLL an
+/// earlier build had left. A no-op when the DLL is up to date.
 fn dylib_path() -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    exe.ancestors()
-        .skip(1)
-        .map(|d| d.join("liquidzorro.dll"))
-        .find(|p| p.exists())
-        .unwrap_or_else(|| panic!("no liquidzorro.dll above {}", exe.display()))
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let status = std::process::Command::new(cargo)
+        .args(["build", "--lib"])
+        .current_dir(manifest)
+        .status()
+        .expect("run cargo build");
+    assert!(status.success(), "cargo build of the DLL failed");
+    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), Into::into);
+    let dll = target.join("debug").join("liquidzorro.dll");
+    assert!(dll.exists(), "no DLL at {}", dll.display());
+    dll
 }
 
 fn cstring_buf(min_len: usize) -> Vec<c_char> {
