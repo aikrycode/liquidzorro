@@ -10,7 +10,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "rel-*"]
     tags: ["v*"]
   pull_request:
 
