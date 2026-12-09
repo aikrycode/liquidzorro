@@ -45,7 +45,7 @@ fn a_cached_price_is_reused_for_a_moment() {
 fn reads_the_account() {
     let _s = mock::session();
     let (balance, trade_val, margin) = account_balance().expect("account");
-    assert!(balance >= START_USDC, "classic: spot and perp added: {balance}");
+    assert!(balance >= START_USDC, "classic: spot and perp are added");
     assert_eq!((trade_val, margin), (0.0, 0.0));
     assert_eq!(net_position(PERP), Some(0.0));
     assert_eq!(net_position(SPOT), Some(0.0));
@@ -70,7 +70,7 @@ fn a_perp_long_opens_reports_and_closes() {
     assert_eq!(close, 2010.0);
     assert!(profit > 0.0, "a long gains when the price rises: {profit}");
     let (_, trade_val, margin) = account_balance().unwrap();
-    assert!(trade_val > 0.0 && margin > 0.0, "{trade_val} {margin}");
+    assert!(trade_val > 0.0 && margin > 0.0, "an open long shows P&L and margin");
     assert!(trade_funding(PERP, 0.0075) != 0.0);
 
     let half = close_trade(id, fill / 2, 0.0).expect("half");

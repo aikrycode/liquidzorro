@@ -114,7 +114,7 @@ class Stages(unittest.TestCase):
         self.assertEqual(z.parse_stage("unit"), ("unit", "cargo test", None))
         self.assertEqual(z.parse_stage("live:exports_the_asset_list"), ("live", "exports_the_asset_list", None))
 
-    def test_a_stored_password_is_not_a_clean_run(self):
+    def test_a_remembered_key_is_not_a_clean_run(self):
         out = run(window=WINDOW + ["!Hyperliquid: logging in (testnet)... User blank, Password set"])
         code, reasons = z.verdict(out, 3)
         self.assertEqual(code, z.EXIT_INCOMPLETE)

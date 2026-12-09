@@ -235,7 +235,7 @@ fn an_api_wallet_trades_for_its_account() {
         .expect("the API wallet logs in for the account");
     assert_eq!(as_agent, account);
     let (balance, _, _) = account_balance().expect("balance as the API wallet");
-    assert!((balance - own_balance).abs() < 1.0, "not the account's balance: {balance} vs {own_balance}");
+    assert!((balance - own_balance).abs() < 1.0, "not the account's balance: off by {:.2}", balance - own_balance);
 
     let price = asset_price(TEST_PERP).expect("price");
     set_leverage(TEST_PERP, 1).expect("1x");
@@ -367,7 +367,6 @@ fn places_and_closes_a_spot_order() {
     let (pair, base_token) = test_pair(plugin);
 
     let (balance_before, ..) = account_balance().expect("account_balance before");
-    println!("USDC balance before: {balance_before}");
 
     let price = asset_price(&pair).expect("price for sizing");
     let real_qty = minimum_qty(price);
@@ -394,10 +393,7 @@ fn places_and_closes_a_spot_order() {
     }
 
     let (balance_after, ..) = account_balance().expect("account_balance after");
-    println!(
-        "USDC balance after: {balance_after} (delta: {})",
-        balance_after - balance_before
-    );
+    println!("USDC balance moved by {:.4}", balance_after - balance_before);
 }
 
 /// Covers the GTC + DO_CANCEL path, which the market-order tests never
@@ -480,8 +476,9 @@ fn spot_decimals_for(_spot: &crate::assets::AssetInfo, sz_decimals: u32) -> u32 
 /// A short is the thing spot could never express. Opens one, checks the
 /// position reports **negative**, then closes it with `closing = true` so
 /// the order is reduce-only and cannot overshoot into a long.
-/// Prints the raw balances behind `account_balance`: spot USDC total and
-/// hold, perp account value and unrealized P&L.
+/// How the raw figures behind `account_balance` relate, without the
+/// figures themselves: whether the perp margin sits inside the spot hold
+/// (a unified account) and what the plugin's equity differs from spot by.
 fn raw_balances(plugin: &state::PluginState, when: &str) {
     let (perp, spot) = runtime::get().block_on(async {
         (
@@ -489,14 +486,15 @@ fn raw_balances(plugin: &state::PluginState, when: &str) {
             plugin.info_client.user_token_balances(plugin.address).await.unwrap(),
         )
     });
+    let num = |s: &str| s.parse::<f64>().unwrap_or(0.0);
     let usdc = spot.balances.iter().find(|b| b.coin == "USDC");
-    let upnl: f64 = perp.asset_positions.iter()
-        .filter_map(|p| p.position.unrealized_pnl.parse::<f64>().ok()).sum();
+    let (total, hold) = usdc.map_or((0.0, 0.0), |b| (num(&b.total), num(&b.hold)));
+    let margin = num(&perp.margin_summary.total_margin_used);
+    let equity = account_balance().map(|(b, t, _)| b + t).unwrap_or(0.0);
     println!(
-        "{when}: spot USDC total {:?} hold {:?}; perp account value {} margin {} upnl {upnl}; plugin says {:?}",
-        usdc.map(|b| &b.total), usdc.map(|b| &b.hold),
-        perp.margin_summary.account_value, perp.margin_summary.total_margin_used,
-        account_balance(),
+        "{when}: hold covers the perp margin: {}; plugin equity - spot total = {:.4}",
+        (hold - margin).abs() < 0.01,
+        equity - total
     );
 }
 
@@ -525,11 +523,11 @@ fn equity_is_counted_once_while_a_perp_is_open() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     raw_balances(plugin, "closed");
     let after = equity();
-    println!("equity {before} -> {during} -> {after}");
+    println!("equity moved by {:.4} while open, {:.4} after closing", during - before, after - before);
     // A $10 round trip moves equity by cents; a double count moves it by
     // the whole margin.
-    assert!((during - before).abs() < 1.0, "equity jumped while open: {before} -> {during}");
-    assert!((after - before).abs() < 1.0, "equity jumped after closing: {before} -> {after}");
+    assert!((during - before).abs() < 1.0, "equity jumped by {:.2} while open", during - before);
+    assert!((after - before).abs() < 1.0, "equity jumped by {:.2} after closing", after - before);
 }
 
 #[test]

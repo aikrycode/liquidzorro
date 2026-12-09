@@ -113,7 +113,7 @@ class Outcome:
     refusals: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     agent: bool = False  # logged in through an API wallet
-    stored_password: bool = False  # Zorro sent a Password the field did not show
+    remembered_key: bool = False  # Zorro sent a Password the field did not show
 
 
 def parse(lines) -> Outcome:
@@ -122,7 +122,7 @@ def parse(lines) -> Outcome:
         if "with its API wallet" in line:
             out.agent = True
         if "logging in (" in line and "Password set" in line:
-            out.stored_password = True
+            out.remembered_key = True
         if m := _CHECK.match(line):
             (out.passed if m.group(1) == "PASS" else out.failed).append(m.group(2))
         elif m := _RESULT.search(line):
@@ -151,13 +151,13 @@ def combine(window: Outcome, log: Outcome | None) -> Outcome:
         out.network = log.network or window.network
     out.login_error = log.login_error or window.login_error
     out.agent = window.agent or log.agent
-    out.stored_password = window.stored_password or log.stored_password
+    out.remembered_key = window.remembered_key or log.remembered_key
     out.errors = log.errors + [e for e in window.errors if e not in log.errors]
     out.refusals = log.refusals + [r for r in window.refusals if r not in log.refusals]
     return out
 
 
-STORED_PASSWORD = ("Zorro sent a stored Password, though the field was blank: set Security = 1 in "
+REMEMBERED_KEY_REASON = ("Zorro sent a stored Password, though the field was blank: set Security = 1 in "
                    "Zorro.ini so it stores none, or the run uses that key and not the one meant")
 
 
@@ -166,8 +166,8 @@ def verdict(out: Outcome, expect: int | None) -> tuple[int, list]:
     reasons = []
     if out.network == "mainnet":
         return EXIT_MAINNET, ["the plugin logged in to MAINNET"]
-    if out.stored_password:
-        return EXIT_INCOMPLETE, [STORED_PASSWORD]
+    if out.remembered_key:
+        return EXIT_INCOMPLETE, [REMEMBERED_KEY_REASON]
     if out.network != "testnet":
         reasons.append(f"no testnet login ({out.login_error or 'no login line'})")
     if out.result is None:

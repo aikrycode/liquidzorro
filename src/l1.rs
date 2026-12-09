@@ -60,13 +60,14 @@ pub fn sign(wallet: &PrivateKeySigner, connection_id: B256, is_mainnet: bool) ->
 /// and steps by one, so it trails the clock and the two do not meet.
 pub fn next_nonce() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    // A clock set before 1970 gives no time; the nonce then only counts up.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .ok()
+        .map(|d| d.as_millis() as u64);
     let mut last = LAST.load(Ordering::Relaxed);
     loop {
-        let next = now.max(last + 1);
+        let next = now.map_or(last + 1, |now| now.max(last + 1));
         match LAST.compare_exchange(last, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
             Err(seen) => last = seen,
@@ -135,7 +136,7 @@ mod tests {
         enum Theirs {
             ScheduleCancel(hyperliquid_rust_sdk::ScheduleCancel),
         }
-        let nonce = 1_700_000_000_123;
+        let nonce = next_nonce();
         assert_eq!(
             action_hash(&Mine::ScheduleCancel { time: 1_700_000_000_000 }, nonce, None).unwrap(),
             action_hash(&Theirs::ScheduleCancel(sdk), nonce, None).unwrap(),
