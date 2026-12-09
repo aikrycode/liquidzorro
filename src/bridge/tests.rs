@@ -235,7 +235,7 @@ fn an_api_wallet_trades_for_its_account() {
         .expect("the API wallet logs in for the account");
     assert_eq!(as_agent, account);
     let (balance, _, _) = account_balance().expect("balance as the API wallet");
-    assert!((balance - own_balance).abs() < 1.0, "not the account's balance: off by {:.2}", balance - own_balance);
+    assert!((balance - own_balance).abs() < 1.0, "the API wallet sees another balance than the account");
 
     let price = asset_price(TEST_PERP).expect("price");
     set_leverage(TEST_PERP, 1).expect("1x");
@@ -393,7 +393,8 @@ fn places_and_closes_a_spot_order() {
     }
 
     let (balance_after, ..) = account_balance().expect("account_balance after");
-    println!("USDC balance moved by {:.4}", balance_after - balance_before);
+    // A round trip costs spread and fees, cents; more means a lost leg.
+    assert!((balance_after - balance_before).abs() < 1.0, "the round trip moved the balance by over $1");
 }
 
 /// Covers the GTC + DO_CANCEL path, which the market-order tests never
@@ -488,14 +489,9 @@ fn raw_balances(plugin: &state::PluginState, when: &str) {
     });
     let num = |s: &str| s.parse::<f64>().unwrap_or(0.0);
     let usdc = spot.balances.iter().find(|b| b.coin == "USDC");
-    let (total, hold) = usdc.map_or((0.0, 0.0), |b| (num(&b.total), num(&b.hold)));
+    let hold = usdc.map_or(0.0, |b| num(&b.hold));
     let margin = num(&perp.margin_summary.total_margin_used);
-    let equity = account_balance().map(|(b, t, _)| b + t).unwrap_or(0.0);
-    println!(
-        "{when}: hold covers the perp margin: {}; plugin equity - spot total = {:.4}",
-        (hold - margin).abs() < 0.01,
-        equity - total
-    );
+    println!("{when}: the spot hold covers the perp margin: {}", (hold - margin).abs() < 0.01);
 }
 
 /// Equity must not jump when a perp opens: on a unified account the perp
@@ -523,11 +519,10 @@ fn equity_is_counted_once_while_a_perp_is_open() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     raw_balances(plugin, "closed");
     let after = equity();
-    println!("equity moved by {:.4} while open, {:.4} after closing", during - before, after - before);
     // A $10 round trip moves equity by cents; a double count moves it by
     // the whole margin.
-    assert!((during - before).abs() < 1.0, "equity jumped by {:.2} while open", during - before);
-    assert!((after - before).abs() < 1.0, "equity jumped by {:.2} after closing", after - before);
+    assert!((during - before).abs() < 1.0, "equity jumped by over $1 while open");
+    assert!((after - before).abs() < 1.0, "equity jumped by over $1 after closing");
 }
 
 #[test]
