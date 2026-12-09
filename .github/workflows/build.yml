@@ -53,7 +53,7 @@ jobs:
           Copy-Item examples/AssetsHyperliquid.csv, examples/Accounts.csv dist/History/
           Copy-Item examples/*.c, examples/*.cpp dist/Strategy/
           Copy-Item README.md, LICENSE* dist/ -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: liquidzorro-${{ github.sha }}
           path: liquidzorro/dist
@@ -108,7 +108,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: liquidzorro-${{ github.sha }}
           path: dist
