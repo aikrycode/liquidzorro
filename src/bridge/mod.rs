@@ -606,6 +606,11 @@ filled, and Zorro only keeps polling a GTC order, so it would never see the slic
         ExchangeDataStatus::Resting(order) => {
             let zorro_id = state::register_trade(symbol, order.oid, is_buy, limit_px, sz);
             state::set_pending(zorro_id, true);
+            // Nothing to protect yet: the exits go on once it fills.
+            let tp = take_profit.unwrap_or(0.0);
+            if stop_dist > 0.0 || tp > 0.0 {
+                state::defer_exits(zorro_id, stop_dist.max(0.0), tp);
+            }
             Ok((zorro_id, limit_px, 0))
         }
         // Post-only refusals read "Post only order would have immediately
@@ -1024,6 +1029,34 @@ fn place_exit(
         Some(ExchangeDataStatus::Filled(order)) => Ok(order.oid),
         Some(ExchangeDataStatus::Error(e)) => Err(format!("{name} error: {e}")),
         other => Err(format!("unexpected {name} status: {other:?}")),
+    }
+}
+
+/// Places the stop and take-profit a resting entry was sent with, now that
+/// it has filled, from its price and the size it holds.
+fn place_deferred_exits(zorro_id: i32) {
+    let (stop, tp) = state::take_deferred_exits(zorro_id);
+    let Some(t) = state::get_trade(zorro_id) else { return };
+    for (distance, exit) in [(stop, Exit::Stop), (tp, Exit::TakeProfit)] {
+        if distance <= 0.0 {
+            continue;
+        }
+        match place_exit(&t.coin, t.is_buy, t.remaining_sz, t.entry_price, distance, exit) {
+            Ok(oid) => {
+                if exit == Exit::Stop {
+                    state::set_stop_oid(zorro_id, oid);
+                } else {
+                    state::set_tp_oid(zorro_id, oid);
+                }
+                state::log_message(&format!(
+                    "{} for trade {zorro_id} now it filled: {} {distance} away from {}",
+                    exit.name(),
+                    t.coin,
+                    t.entry_price
+                ));
+            }
+            Err(e) => state::log_message(&format!("!! trade {zorro_id} has NO {}: {e}", exit.name().to_uppercase())),
+        }
     }
 }
 
@@ -1586,6 +1619,9 @@ pub fn trade_status(zorro_id: i32) -> Option<(f64, f64, f64, f64, i32)> {
     }
     if all_filled {
         state::fill_resting(zorro_id);
+        if info.pending {
+            place_deferred_exits(zorro_id);
+        }
     }
     let info = state::get_trade(zorro_id)?;
 
@@ -1665,6 +1701,8 @@ mod unknown_order_tests {
             tp_oid: None,
             exit_price: None,
             exit_profit: 0.0,
+            deferred_stop: 0.0,
+            deferred_tp: 0.0,
             pending,
             twap_id: None,
             twap_running: false,

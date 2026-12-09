@@ -566,3 +566,45 @@ fn cancelling_everything_keeps_the_take_profits_of_open_trades() {
     assert_eq!(cancel_all(), Ok(0));
     assert_eq!(mock::with(|ex| ex.open_orders()), vec![tp]);
 }
+
+#[test]
+fn a_resting_entry_gets_its_exits_once_it_fills() {
+    let _s = mock::session();
+    state::set_order_type(ORDER_TYPE_GTC);
+    state::set_take_profit(Some(100.0));
+    let (id, _, fill) = place_order(PERP, eth_lots(15.0), 1900.0, false, 200.0).expect("rest");
+    state::set_order_type(1);
+    assert_eq!(fill, 0);
+    let t = state::get_trade(id).unwrap();
+    assert!(t.stop_oid.is_none() && t.tp_oid.is_none(), "no exits before a fill");
+    assert_eq!((t.deferred_stop, t.deferred_tp), (200.0, 100.0));
+
+    // The restart carries the distances through the journal.
+    mock::restart();
+    let oid = state::get_trade(id).unwrap().oid;
+    mock::with(|ex| {
+        let o = ex.orders.get_mut(&oid).unwrap();
+        o.status = "filled".into();
+        o.sz = 0.0;
+        ex.positions.insert(PERP.into(), (0.0075, 1900.0));
+    });
+    assert_eq!(trade_status(id).unwrap().4, eth_lots(15.0));
+    let t = state::get_trade(id).unwrap();
+    let (stop, tp) = (t.stop_oid.expect("a stop after the fill"), t.tp_oid.expect("a take-profit after the fill"));
+    let (stop_px, tp_px) = mock::with(|ex| (ex.orders[&stop].px, ex.orders[&tp].px));
+    assert!((stop_px - 1700.0).abs() < 1.0 && (tp_px - 2000.0).abs() < 1.0, "{stop_px} {tp_px}");
+    assert!(mock::logged("now it filled"));
+    trade_status(id).unwrap();
+    assert_eq!(mock::with(|ex| ex.open_orders().len()), 2, "placed once, not every poll");
+}
+
+#[test]
+fn a_resting_entry_cancelled_unfilled_places_no_exits() {
+    let _s = mock::session();
+    state::set_order_type(ORDER_TYPE_GTC);
+    let (id, _, _) = place_order(PERP, eth_lots(15.0), 1900.0, false, 200.0).expect("rest");
+    state::set_order_type(1);
+    cancel_order(id).expect("cancel");
+    trade_status(id).unwrap();
+    assert!(mock::with(|ex| ex.open_orders()).is_empty());
+}

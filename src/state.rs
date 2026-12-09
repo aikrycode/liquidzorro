@@ -63,6 +63,11 @@ pub struct TradeInfo {
     /// sent no close, so it learns the result only from there.
     pub exit_price: Option<f64>,
     pub exit_profit: f64,
+    /// Stop and take-profit distances of an entry still resting, placed as
+    /// exit orders once it fills; 0 for none. Journalled, so an entry that
+    /// fills across a restart is still protected.
+    pub deferred_stop: f64,
+    pub deferred_tp: f64,
     /// True while the order was last seen resting unfilled. Lets an order
     /// the exchange briefly calls unknown keep its last known state.
     pub pending: bool,
@@ -94,6 +99,8 @@ impl TradeInfo {
             tp_oid: None,
             exit_price: None,
             exit_profit: 0.0,
+            deferred_stop: 0.0,
+            deferred_tp: 0.0,
             pending: false,
             twap_id: None,
             twap_running: false,
@@ -403,6 +410,27 @@ pub fn mark_exited(zorro_id: i32, price: f64, profit: f64, fee: f64) {
         info.exit_profit = profit;
         info.close_fees += fee;
     });
+}
+
+/// Holds a resting entry's exit distances until it fills.
+pub fn defer_exits(zorro_id: i32, stop: f64, tp: f64) {
+    with_trade(zorro_id, |info| {
+        info.deferred_stop = stop;
+        info.deferred_tp = tp;
+    });
+}
+
+/// Hands back the distances held for a resting entry, once.
+pub fn take_deferred_exits(zorro_id: i32) -> (f64, f64) {
+    let Some(plugin) = get() else { return (0.0, 0.0) };
+    let taken = plugin
+        .trades
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&zorro_id)
+        .map_or((0.0, 0.0), |t| (std::mem::take(&mut t.deferred_stop), std::mem::take(&mut t.deferred_tp)));
+    persist();
+    taken
 }
 
 pub fn set_tp_oid(zorro_id: i32, oid: u64) {

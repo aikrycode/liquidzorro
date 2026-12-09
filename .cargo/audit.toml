@@ -1,0 +1,14 @@
+# cargo audit settings, read locally and in CI.
+#
+# Every advisory ignored here is one this repository cannot fix itself.
+# Remove the entry once the upstream fix is in Cargo.lock.
+
+[advisories]
+ignore = [
+    # crypto-bigint 0.5: timing variability in constant-time operations.
+    # It comes in through alloy's elliptic-curve (k256) signing code, and
+    # the fix is in crypto-bigint 0.7, which alloy does not use yet. The
+    # plugin signs with a local key on the trader's own machine; an
+    # attacker would need precise timing of those signatures.
+    "RUSTSEC-2026-0387",
+]

@@ -114,7 +114,13 @@ python tests/zorro/zorrorun.py --deploy unit probe restart spot:27 perp:58
 
 ### In CI
 
-`.github/workflows/build.yml` runs the offline tests and builds both DLLs on every push and pull request, with the SDK checked out beside the plugin at a pinned commit. A `v*` tag also publishes the DLLs, the asset list and the examples as a release.
+`.github/workflows/build.yml` runs on every push and pull request:
+
+- **build:** the offline tests and both DLLs, with the SDK checked out beside the plugin at a pinned commit.
+- **codeql:** static analysis (SAST) of the Rust plugin, the Python runner and the workflows, with CodeQL's `security-extended` queries, free for public repositories. Findings show in the repository's Security tab.
+- **audit:** `cargo audit` against the RustSec advisory database. Advisories this repository cannot fix are listed, with the reason, in `.cargo/audit.toml`.
+
+A `v*` tag also publishes the DLLs, the asset list and the examples as a release, but only once all three jobs have passed.
 
 ## Implementation notes
 
@@ -123,6 +129,7 @@ python tests/zorro/zorrorun.py --deploy unit probe restart spot:27 perp:58
 - **The journal** is `Data\Hyperliquid_<network>_<address>.trades.json`, written to a side file and renamed over the old one, so a crash mid-write leaves the previous book. Only a new process reads it; a re-login within one keeps the book in memory, and a login to another account or network drops it.
 - **The restart check** asks the exchange about each restored trade's stop (open, triggered, or gone) and, for perps, whether the position is now flat. It retires a flat perp's trades only when they all point the same way.
 - **Stops and take-profits** are reduce-only trigger orders on the exchange (`sl` and `tp`). A close cancels both; the exchange usually retires them with the position first, which the log reports as "already gone". A take-profit's limit is the entry price, so it never closes at a loss.
+- **A resting entry's exits** wait in its trade record (`deferred_stop`, `deferred_tp`, journalled) and are placed when `BrokerTrade` first sees the order filled completely.
 - **An exit that fired** is found by `BrokerTrade`, which asks about a trade's exit orders at most every 5 seconds and retires the trade at the exit's fills, reporting their price and profit.
 - **Spot buys** pay their fee in the coin, so the trade is booked net of it; a close sells whole size steps and books any unsellable sliver as lost with the trade.
 - **Fees** come from the fills feed, which can index a fill after the order reports it; the plugin retries the lookup, and books a late close fee on a later poll.
