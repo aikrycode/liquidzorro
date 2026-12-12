@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Trading
+- **Sub-accounts:** the sub-account's address in User and the main account's key (or one of its API wallets') in Password; orders go to the sub-account, whose positions stay apart from the main account's.
+
 ## 0.2.0 — 2026-12-09
 
 The first release with prebuilt plugins. Perpetuals and spot on Hyperliquid, tested end to end on testnet through 32-bit Zorro with Lite-C. Not yet run against mainnet: see the Known Issues in the README.

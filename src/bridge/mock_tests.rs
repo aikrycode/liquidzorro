@@ -422,6 +422,43 @@ fn a_dead_man_request_that_fails_leaves_it_off() {
 }
 
 #[test]
+fn a_sub_account_is_traded_with_its_address_as_the_vault() {
+    let _s = mock::session();
+    let master = format!("{:#x}", mock::address());
+    let sub = alloy::primitives::Address::repeat_byte(9);
+    let sub_text = format!("{sub:#x}");
+
+    // Another master's sub-account is refused at login.
+    let other = format!("{:#x}", alloy::primitives::Address::repeat_byte(7));
+    mock::with(|ex| ex.subs.insert(sub_text.clone(), other));
+    assert!(mock::login_as(&mock::key(), &sub_text).unwrap_err().contains("sub-account of"));
+
+    // The master's key trades it: reads ask for the sub-account, orders carry it.
+    mock::with(|ex| ex.subs.insert(sub_text.clone(), master.clone()));
+    assert_eq!(mock::login_as(&mock::key(), &sub_text), Ok(sub));
+    assert!(mock::logged("trading sub-account"));
+    account_balance().unwrap();
+    let asked = mock::with(|ex| ex.seen.iter().rev().find(|(k, _)| k == "clearinghouseState").unwrap().1["user"].clone());
+    assert_eq!(asked.as_str().unwrap().to_lowercase(), sub_text);
+    place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("the master signs for its sub-account");
+    let vault = mock::with(|ex| ex.seen.iter().rev().find(|(k, _)| k == "exchange:order").unwrap().1["vaultAddress"].clone());
+    assert_eq!(vault.as_str().unwrap().to_lowercase(), sub_text, "the order names the sub-account");
+
+    // An API wallet of the master trades it the same way.
+    let agent: alloy::primitives::Address =
+        mock::agent_key().parse::<alloy::signers::local::PrivateKeySigner>().unwrap().address();
+    mock::with(|ex| ex.agents.insert(format!("{agent:#x}"), master.clone()));
+    assert_eq!(mock::login_as(&mock::agent_key(), &sub_text), Ok(sub));
+    place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).expect("the master's API wallet signs for it");
+
+    // The master's own account still trades without a vault.
+    assert_eq!(mock::login_as(&mock::key(), " "), Ok(mock::address()));
+    place_order(PERP, eth_lots(15.0), 0.0, false, 0.0).unwrap();
+    let vault = mock::with(|ex| ex.seen.iter().rev().find(|(k, _)| k == "exchange:order").unwrap().1["vaultAddress"].clone());
+    assert!(vault.is_null(), "no vault on the master's own orders");
+}
+
+#[test]
 fn an_api_wallet_trades_the_account_that_approved_it() {
     let _s = mock::session();
     let account = mock::address();

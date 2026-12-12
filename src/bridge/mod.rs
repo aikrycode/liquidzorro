@@ -34,9 +34,13 @@ pub fn login(privkey: Option<&str>, base_url: BaseUrl) -> Result<alloy::primitiv
 }
 
 /// `login`, trading `account` when one is given: the key is then an API
-/// wallet ("agent") the account has approved. It signs the orders, and
-/// every balance, position and order is read from the account. An API
-/// wallet cannot withdraw, so a leaked key cannot take the funds out.
+/// wallet ("agent") the account has approved, or the account is a
+/// sub-account of the key's account (or of the account whose API wallet
+/// the key is). The key signs the orders, a sub-account's with its address
+/// as the vault address, and every balance, position and order is read
+/// from the account. An API wallet cannot withdraw, so a leaked key cannot
+/// take the funds out; a sub-account keeps its positions apart from the
+/// master's, so two strategies on one coin do not net.
 pub fn login_as(
     privkey: Option<&str>,
     account: Option<&str>,
@@ -57,31 +61,46 @@ pub fn login_as(
         None => signer,
     };
 
-    let (info_client, exchange_client) = runtime::get().block_on(async {
+    let (info_client, exchange_client, how) = runtime::get().block_on(async {
         let info_client = InfoClient::new(None, Some(base_url))
             .await
             .map_err(|e| format!("InfoClient connect failed: {e}"))?;
-        let exchange_client = ExchangeClient::new(None, wallet, Some(base_url), None, None)
-            .await
-            .map_err(|e| format!("ExchangeClient connect failed: {e}"))?;
         // sanity-check connectivity
         info_client
             .spot_meta()
             .await
             .map_err(|e| format!("spot_meta probe failed: {e}"))?;
-        if address != signer {
-            let body = format!(r#"{{"type":"userRole","user":"{signer:#x}"}}"#);
-            let reply = info_client
-                .http_client
-                .post("/info", body)
-                .await
-                .map_err(|e| format!("cannot ask the exchange whose API wallet the key is: {e}"))?;
-            check_agent(&reply, signer, address)?;
-        }
-        Ok::<_, String>((info_client, exchange_client))
+        let how = if address == signer {
+            Trading::Own
+        } else {
+            let role = |who: Address| {
+                let body = format!(r#"{{"type":"userRole","user":"{who:#x}"}}"#);
+                let info = &info_client;
+                async move {
+                    info.http_client
+                        .post("/info", body)
+                        .await
+                        .map_err(|e| format!("cannot ask the exchange what {who} is: {e}"))
+                }
+            };
+            let of_key = role(signer).await?;
+            let of_account = role(address).await?;
+            trading(&of_key, &of_account, signer, address)?
+        };
+        let vault = matches!(how, Trading::SubAccount).then_some(address);
+        let exchange_client = ExchangeClient::new(None, wallet, Some(base_url), None, vault)
+            .await
+            .map_err(|e| format!("ExchangeClient connect failed: {e}"))?;
+        Ok::<_, String>((info_client, exchange_client, how))
     })?;
-    if address != signer {
-        state::log_message(&format!("Hyperliquid: trading {address} with its API wallet {signer}"));
+    match how {
+        Trading::Own => {}
+        Trading::ApiWallet => {
+            state::log_message(&format!("Hyperliquid: trading {address} with its API wallet {signer}"));
+        }
+        Trading::SubAccount => {
+            state::log_message(&format!("Hyperliquid: trading sub-account {address}, signed by {signer}"));
+        }
     }
 
     match state::init(info_client, exchange_client, address, mainnet) {
@@ -225,6 +244,46 @@ mod reconcile_tests {
     }
 }
 
+/// How the key trades the account User names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trading {
+    /// User blank or the key's own address.
+    Own,
+    /// The key is an API wallet the account approved.
+    ApiWallet,
+    /// The account is a sub-account of the key's account, or of the account
+    /// whose API wallet the key is: orders carry it as the vault address.
+    SubAccount,
+}
+
+/// How `signer` may trade `account`, from the exchange's `userRole` replies
+/// for each: an API wallet of the account, or a sub-account
+/// (`{"role":"subAccount","data":{"master":...}}`) of the key's account or
+/// of the account the key is an API wallet of. Anything else fails at
+/// login, with the reason, instead of at the first order.
+fn trading(of_key: &str, of_account: &str, signer: Address, account: Address) -> Result<Trading, String> {
+    if check_agent(of_key, signer, account).is_ok() {
+        return Ok(Trading::ApiWallet);
+    }
+    let read = |reply: &str| serde_json::from_str::<serde_json::Value>(reply).ok();
+    let master = read(of_account)
+        .filter(|r| r["role"].as_str() == Some("subAccount"))
+        .and_then(|r| r["data"]["master"].as_str().and_then(|m| m.parse::<Address>().ok()));
+    let Some(master) = master else {
+        return check_agent(of_key, signer, account).map(|()| Trading::ApiWallet);
+    };
+    let key_owner = read(of_key)
+        .filter(|r| r["role"].as_str() == Some("agent"))
+        .and_then(|r| r["data"]["user"].as_str().and_then(|u| u.parse::<Address>().ok()));
+    if master == signer || key_owner == Some(master) {
+        Ok(Trading::SubAccount)
+    } else {
+        Err(format!(
+            "{account} is a sub-account of {master}: log in with that account's key or one of its API wallets"
+        ))
+    }
+}
+
 /// Whether `signer` is an API wallet of `account`, from the exchange's
 /// `userRole` reply for `signer`: `{"role":"agent","data":{"user":...}}`.
 /// Checked at login so a wrong key fails there, with a reason, instead of
@@ -242,6 +301,31 @@ fn check_agent(reply: &str, signer: Address, account: Address) -> Result<(), Str
         _ => Err(format!(
             "the key's address {signer} is not an API wallet of {account}: approve it on Hyperliquid under API, or leave User blank to trade the key's own account"
         )),
+    }
+}
+
+#[cfg(test)]
+mod trading_tests {
+    use super::{trading, Trading};
+    use alloy::primitives::Address;
+
+    #[test]
+    fn a_sub_account_is_traded_by_its_master_or_the_masters_api_wallet() {
+        let (key, master, sub, other) =
+            (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3), Address::repeat_byte(4));
+        let agent_of = |owner: Address| format!(r#"{{"role":"agent","data":{{"user":"{owner:#x}"}}}}"#);
+        let sub_of = |m: Address| format!(r#"{{"role":"subAccount","data":{{"master":"{m:#x}"}}}}"#);
+        let user = r#"{"role":"user"}"#;
+        // The master's own key, and an API wallet of the master.
+        assert_eq!(trading(user, &sub_of(key), key, sub), Ok(Trading::SubAccount));
+        assert_eq!(trading(&agent_of(master), &sub_of(master), key, sub), Ok(Trading::SubAccount));
+        // An API wallet of the account itself, as before.
+        assert_eq!(trading(&agent_of(sub), user, key, sub), Ok(Trading::ApiWallet));
+        // Another master's sub-account, or a plain account the key has no part in.
+        assert!(trading(user, &sub_of(other), key, sub).unwrap_err().contains("sub-account of"));
+        assert!(trading(&agent_of(other), &sub_of(master), key, sub).is_err());
+        assert!(trading(user, user, key, sub).unwrap_err().contains("not an API wallet"));
+        assert!(trading("oops", "oops", key, sub).is_err());
     }
 }
 

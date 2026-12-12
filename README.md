@@ -46,6 +46,8 @@ Select **Hyperliquid** in Zorro's Broker list. Leave User blank and paste the pr
 
 **With an API wallet** (recommended for real funds): approve one on Hyperliquid under *API*, put your account's address (`0x...`) in User and the API wallet's private key in Password. The plugin checks at login that the key is an API wallet of that account, then trades and reads the account as if with its own key. An API wallet cannot withdraw, so a leaked key cannot take the funds out.
 
+**With a sub-account** (to keep one strategy's positions apart from another's on the same coin): create one on Hyperliquid under *Sub-Accounts* and move funds to it there, then put the sub-account's address in User and the main account's key, or one of its API wallets' keys, in Password. The plugin checks at login that the sub-account belongs to that account, reads its balance, positions and orders, and sends every order for it.
+
 You can switch between Demo and Real, or paste another key, and press `[Trade]` again without restarting Zorro. When the connection drops, Zorro logs out and back in by itself, and the plugin keeps its open trades across that.
 
 > Verified end to end on the 32-bit `Zorro.exe` with Lite-C, on testnet.

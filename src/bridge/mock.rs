@@ -75,6 +75,8 @@ pub struct Exchange {
     pub oracle: HashMap<String, f64>,
     /// API wallets and the account each trades for, as `userRole` answers.
     pub agents: HashMap<String, String>,
+    /// Sub-accounts and their masters, as `userRole` answers.
+    pub subs: HashMap<String, String>,
 }
 
 impl Exchange {
@@ -97,6 +99,7 @@ impl Exchange {
             deadman_ok: false,
             books: true,
             agents: HashMap::new(),
+            subs: HashMap::new(),
             oracle: HashMap::new(),
         }
     }
@@ -433,9 +436,10 @@ fn info(ex: &mut Exchange, kind: &str, body: &Value) -> Option<Value> {
         }
         "userRole" => {
             let user = body["user"].as_str()?.to_lowercase();
-            match ex.agents.get(&user) {
-                Some(owner) => json!({"role": "agent", "data": {"user": owner}}),
-                None => json!({"role": "user"}),
+            match (ex.agents.get(&user), ex.subs.get(&user)) {
+                (Some(owner), _) => json!({"role": "agent", "data": {"user": owner}}),
+                (None, Some(master)) => json!({"role": "subAccount", "data": {"master": master}}),
+                (None, None) => json!({"role": "user"}),
             }
         }
         "twapHistory" => json!(ex.twaps),
