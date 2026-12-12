@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-13
+
+Trading a sub-account, so two strategies on one coin keep their positions apart. Tested on the plugin's mock exchange; not yet run against a real testnet sub-account.
 
 ### Trading
 - **Sub-accounts:** the sub-account's address in User and the main account's key (or one of its API wallets') in Password; orders go to the sub-account, whose positions stay apart from the main account's.
