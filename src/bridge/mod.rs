@@ -2257,33 +2257,77 @@ mod roll_tests {
 ///
 /// From the live feed when it has a book for `symbol`. Otherwise the mid
 /// over HTTP with no spread, which is what every poll used to return.
+#[cfg(test)]
 pub fn quote(symbol: &str) -> Option<(f64, f64)> {
+    quote_why(symbol).ok()
+}
+
+/// [`quote`], or why there is no price.
+pub fn quote_why(symbol: &str) -> Result<(f64, f64), String> {
     crate::feed::maintain();
     for line in crate::feed::take_log() {
         state::log_message(&line);
     }
     if let Some(book) = crate::feed::book(symbol) {
-        return Some((book.ask, book.ask - book.bid));
+        return Ok((book.ask, book.ask - book.bid));
     }
-    asset_price(symbol).map(|mid| (mid, 0.0))
+    asset_price_why(symbol).map(|mid| (mid, 0.0))
 }
 
 /// Mid price of `symbol`: from the live feed while it is up, else over
 /// HTTP via `all_mids`.
 pub fn asset_price(symbol: &str) -> Option<f64> {
+    asset_price_why(symbol).ok()
+}
+
+/// [`asset_price`], or why there is none.
+pub fn asset_price_why(symbol: &str) -> Result<f64, String> {
     if let Some(mid) = crate::feed::mid(symbol) {
-        return Some(mid);
+        return Ok(mid);
     }
-    let plugin = state::get()?;
+    let plugin = state::get().ok_or("not logged in")?;
     let mut held = MIDS.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = held
         .as_ref()
         .is_some_and(|(at, mainnet, _)| at.elapsed() < MIDS_TTL && *mainnet == plugin.mainnet);
     if !fresh {
-        let mids = runtime::get().block_on(plugin.info_client.all_mids()).ok()?;
+        let mids = runtime::get()
+            .block_on(plugin.info_client.all_mids())
+            .map_err(|e| format!("live feed down, and the price request failed: {e}"))?;
         *held = Some((std::time::Instant::now(), plugin.mainnet, mids));
     }
-    held.as_ref()?.2.get(symbol)?.parse().ok()
+    let mid = held
+        .as_ref()
+        .and_then(|h| h.2.get(symbol))
+        .ok_or_else(|| format!("the exchange lists no price for {symbol}"))?;
+    mid.parse()
+        .map_err(|_| format!("the exchange's price for {symbol} is not a number: {mid}"))
+}
+
+/// What BrokerAsset last said about each symbol's missing price. Zorro
+/// asks every tick: an outage is told once with its reason, again only if
+/// the reason changes, and its end once.
+static PRICE_TROUBLE: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+/// The line to log for `symbol` after a price request, if any.
+pub fn price_line(symbol: &str, outcome: Result<(), &str>) -> Option<String> {
+    let mut held = PRICE_TROUBLE.lock().unwrap_or_else(|e| e.into_inner());
+    let trouble = held.get_or_insert_with(std::collections::HashMap::new);
+    match outcome {
+        Ok(()) => trouble
+            .remove(symbol)
+            .map(|_| format!("BrokerAsset({symbol}): price available again")),
+        Err(why) => {
+            if trouble.get(symbol).map(String::as_str) == Some(why) {
+                return None;
+            }
+            trouble.insert(symbol.to_string(), why.to_string());
+            Some(format!(
+                "BrokerAsset({symbol}): price unavailable: {why} (said once until it changes)"
+            ))
+        }
+    }
 }
 
 /// How long one `all_mids` answer serves while the live feed is down.

@@ -185,9 +185,19 @@ pub unsafe extern "C" fn BrokerAsset(
             state::log_message(&format!("BrokerAsset({symbol}): not logged in"));
             return 0;
         }
-        let Some((price, spread)) = bridge::quote(symbol) else {
-            state::log_message(&format!("BrokerAsset({symbol}): price unavailable"));
-            return 0;
+        let (price, spread) = match bridge::quote_why(symbol) {
+            Ok(q) => {
+                if let Some(line) = bridge::price_line(symbol, Ok(())) {
+                    state::log_message(&line);
+                }
+                q
+            }
+            Err(why) => {
+                if let Some(line) = bridge::price_line(symbol, Err(&why)) {
+                    state::log_message(&line);
+                }
+                return 0;
+            }
         };
         let (lot, pip) = match bridge::lot_size(symbol).and_then(|lot| Ok((lot, bridge::pip(symbol)?))) {
             Ok(v) => v,
