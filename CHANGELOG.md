@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — 2026-12-14
+
+### Log
+- **A missing price says why, and that trading stopped:** when `BrokerAsset` gets no price, the log says once, as a `!!` alert, that trading the asset has stopped and why (no price listed, feed and price request down, not logged in), again only if the reason changes, and once that trading resumes when the price comes back.
+
 ## 0.3.0 — 2026-12-13
 
 Trading a sub-account, so two strategies on one coin keep their positions apart. Tested on the plugin's mock exchange; not yet run against a real testnet sub-account.
