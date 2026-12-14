@@ -31,6 +31,25 @@ fn logs_in_and_reads_the_market() {
 }
 
 #[test]
+fn a_missing_price_says_why() {
+    let _s = mock::session();
+    let why = asset_price_why("NOPE").unwrap_err();
+    assert!(why.contains("lists no price for NOPE"), "{why}");
+}
+
+#[test]
+fn a_price_outage_is_logged_once_with_its_reason_and_its_end_once() {
+    let sym = "OUTAGE-TEST";
+    assert_eq!(price_line(sym, Ok(())), None, "nothing to say while prices come");
+    let first = price_line(sym, Err("feed down")).unwrap();
+    assert!(first.contains("price unavailable: feed down"), "{first}");
+    assert_eq!(price_line(sym, Err("feed down")), None, "not again every tick");
+    assert!(price_line(sym, Err("request failed")).unwrap().contains("request failed"));
+    assert!(price_line(sym, Ok(())).unwrap().contains("available again"));
+    assert_eq!(price_line(sym, Ok(())), None);
+}
+
+#[test]
 fn a_cached_price_is_reused_for_a_moment() {
     let _s = mock::session();
     asset_price(PERP);
