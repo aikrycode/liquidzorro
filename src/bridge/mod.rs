@@ -2317,14 +2317,14 @@ pub fn price_line(symbol: &str, outcome: Result<(), &str>) -> Option<String> {
     match outcome {
         Ok(()) => trouble
             .remove(symbol)
-            .map(|_| format!("BrokerAsset({symbol}): price available again")),
+            .map(|_| format!("BrokerAsset({symbol}): price available again, trading {symbol} resumes")),
         Err(why) => {
             if trouble.get(symbol).map(String::as_str) == Some(why) {
                 return None;
             }
             trouble.insert(symbol.to_string(), why.to_string());
             Some(format!(
-                "BrokerAsset({symbol}): price unavailable: {why} (said once until it changes)"
+                "!! BrokerAsset({symbol}): price unavailable, TRADING {symbol} STOPPED: {why} (said once until it changes)"
             ))
         }
     }

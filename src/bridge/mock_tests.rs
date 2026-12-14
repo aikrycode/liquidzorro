@@ -42,10 +42,10 @@ fn a_price_outage_is_logged_once_with_its_reason_and_its_end_once() {
     let sym = "OUTAGE-TEST";
     assert_eq!(price_line(sym, Ok(())), None, "nothing to say while prices come");
     let first = price_line(sym, Err("feed down")).unwrap();
-    assert!(first.contains("price unavailable: feed down"), "{first}");
+    assert!(first.contains("TRADING OUTAGE-TEST STOPPED: feed down"), "{first}");
     assert_eq!(price_line(sym, Err("feed down")), None, "not again every tick");
     assert!(price_line(sym, Err("request failed")).unwrap().contains("request failed"));
-    assert!(price_line(sym, Ok(())).unwrap().contains("available again"));
+    assert!(price_line(sym, Ok(())).unwrap().contains("trading OUTAGE-TEST resumes"));
     assert_eq!(price_line(sym, Ok(())), None);
 }
 
